@@ -1,14 +1,14 @@
 {
-  "release": "2026.11.05.2",
+  "release": "2026.12.08.1",
   "skills": [
     {
       "id": "base.jewelry-search",
       "name": "jewelry-search",
-      "description": "Find and explain verified jewelry products and explicit search constraints.",
-      "version": "1.0.0",
+      "description": "Find verified jewelry products through GIS first and use tenant-scoped image search only as a fallback.",
+      "version": "1.1.0",
       "status": "ready",
       "executor": "discovery.product",
-      "digest": "41b09ffe4b946edc19ecac34551a41630fc474642f1caba547936446c97d5c80"
+      "digest": "d7a5aa139704027687a11e6b7b67d2eb8d98099309c66717dcd6b402b10c31c9"
     },
     {
       "id": "base.knowledge-answer",

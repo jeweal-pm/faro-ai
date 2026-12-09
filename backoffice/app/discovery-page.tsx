@@ -9,6 +9,7 @@ import ProcurementAssistant from './ProcurementAssistant';
 import CustomerBirthdayAssistant from './CustomerBirthdayAssistant';
 import DocumentPoCorrectionForm, { serializeDocumentPoCorrection, type DocumentPoCorrection } from './DocumentPoCorrectionForm';
 import { isDocumentRequestHint } from './chat-intent-hints';
+import { postAnswerFollowUps } from './post-answer-follow-ups';
 
 type FilterState = {
   product_type?: string;
@@ -55,6 +56,85 @@ const facets = [
 const jewelryTypes: Record<string, string> = { Ring: 'ring', Necklace: 'necklace', Earrings: 'earring', Pendant: 'pendant', Bracelet: 'bracelet' };
 const MAX_DOCUMENT_BYTES = 20 * 1024 * 1024;
 const DOCUMENT_ACTIVE = new Set(['queued', 'validating', 'processing']);
+const salesReportNames: Record<string, string> = {
+  sales_by_sku: 'Sales by SKU', sales_by_metal: 'Sales by Metal', sales_by_metal_and_stone: 'Sales by Metal & Stone',
+  sales_by_stone: 'Sales by Stone', sales_by_size: 'Sales by Size', sales_by_collection: 'Sales by Collection',
+  sales_by_style: 'Sales by Style', sales_by_salesperson: 'Sales by Salesperson', sales_by_item: 'Sales by Item',
+  sales_by_stock_aging: 'Sales by Stock Aging',
+};
+
+function reportCell(value: unknown) {
+  if (value === null || value === undefined || value === '') return '—';
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+  if (typeof value === 'object') return JSON.stringify(value);
+  return String(value);
+}
+
+function reportLabel(value: string) {
+  return value.replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function reportNumber(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const normalized = value.replace(/[,\s]/g, '').replace(/^[^\d+\-.]*/, '').replace(/[^\d.\-].*$/, '');
+  const parsed = Number(normalized);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function reportImageUrl(value: unknown): string | null {
+  let candidate: unknown = value;
+  if (Array.isArray(candidate)) candidate = candidate[0];
+  if (candidate && typeof candidate === 'object') {
+    const image = candidate as Record<string, unknown>;
+    candidate = image.url ?? image.src ?? image.image_url ?? image.path;
+  }
+  if (typeof candidate !== 'string') return null;
+  const trimmed = candidate.trim();
+  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    try { return reportImageUrl(JSON.parse(trimmed)); } catch { return null; }
+  }
+  try {
+    const url = new URL(trimmed);
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.toString() : null;
+  } catch { return null; }
+}
+
+function SalesReportChart({ rows }: { rows: Record<string, unknown>[] }) {
+  if (!rows.length) return null;
+  const keys = Object.keys(rows[0]);
+  const keyFor = (candidates: string[]) => candidates.map((candidate) => keys.find((key) => key.trim().toLowerCase().replaceAll(' ', '_') === candidate)).find(Boolean);
+  const labelKey = keyFor(['sku', 'mother_sku', 'item_name', 'product_name', 'item', 'metal', 'stone', 'size', 'collection', 'style', 'salesperson']);
+  const metricKey = keyFor(['sales', 'total_sales', 'sales_amount', 'quantity', 'total_quantity', 'amount', 'amount_from_overall_sales', 'stock_age']);
+  if (!labelKey || !metricKey) return null;
+  const points = rows.map((row) => ({ label: reportCell(row[labelKey]), value: reportNumber(row[metricKey]) }))
+    .filter((point): point is { label: string; value: number } => point.value !== null)
+    .sort((a, b) => b.value - a.value)
+    .slice(0, 8);
+  const max = Math.max(...points.map((point) => Math.max(0, point.value)), 0);
+  if (points.length < 2 || max <= 0) return null;
+  return <section className="sales-report-chart" aria-label={`${reportLabel(metricKey)} by ${reportLabel(labelKey)}`}>
+    <div className="sales-report-chart-heading"><h3>{reportLabel(metricKey)} by {reportLabel(labelKey)}</h3><span>Top {points.length}</span></div>
+    <ol>{points.map((point, index) => <li key={`${point.label}-${index}`}>
+      <span className="sales-report-chart-label" title={point.label}>{point.label}</span>
+      <span className="sales-report-chart-track" aria-hidden="true"><span style={{ width: `${Math.max(3, (point.value / max) * 100)}%` }} /></span>
+      <strong>{reportCell(point.value)}</strong>
+    </li>)}</ol>
+  </section>;
+}
+
+function SalesReportCell({ column, value }: { column: string; value: unknown }) {
+  const normalized = column.toLowerCase().replaceAll(' ', '_');
+  if (normalized === 'main_images' || normalized === 'main_image') {
+    const src = reportImageUrl(value);
+    return src ? <img className="sales-report-thumbnail" src={src} alt="Product" loading="lazy" referrerPolicy="no-referrer" /> : <span>—</span>;
+  }
+  return <>{reportCell(value)}</>;
+}
+
+function outstandingDate(value: string) {
+  return value.includes('T') ? value.slice(0, value.indexOf('T')) : value || '—';
+}
 
 function initialDocumentOcrText(job: DocumentImportJob) {
   if (typeof job.corrected_ocr_text === 'string') return job.corrected_ocr_text;
@@ -166,6 +246,12 @@ export default function DiscoveryPage({ trainingOptions = { local: false, shared
   const [loginPassword, setLoginPassword] = useState('');
   const [loginError, setLoginError] = useState('');
   const [query, setQuery] = useState('');
+  const [debugPromptMode, setDebugPromptMode] = useState(false);
+  const [debugPromptPanelOpen, setDebugPromptPanelOpen] = useState(false);
+  const [debugPromptFilter, setDebugPromptFilter] = useState('');
+  const [debugPromptPage, setDebugPromptPage] = useState(0);
+  const [debugPromptLoading, setDebugPromptLoading] = useState(false);
+  const [debugPrompts, setDebugPrompts] = useState<Array<{ id: string; module: string; prompt: string }>>([]);
   const [consented, setConsented] = useState(false);
   const [knowledgeImprovementConsented, setKnowledgeImprovementConsented] = useState(false);
   const [trainingLocalConsented, setTrainingLocalConsented] = useState(false);
@@ -203,6 +289,36 @@ export default function DiscoveryPage({ trainingOptions = { local: false, shared
   const generatedFacetPromptRef = useRef('');
   const promptBeforeFacetsRef = useRef('');
   const documentProcurementStartedRef = useRef<string | null>(null);
+  const filteredDebugPrompts = debugPrompts.filter((item) => `${item.prompt} ${item.module}`.toLowerCase().includes(debugPromptFilter.trim().toLowerCase()));
+  const debugPromptPageCount = Math.max(1, Math.ceil(filteredDebugPrompts.length / 40));
+  const visibleDebugPrompts = filteredDebugPrompts.slice(Math.min(debugPromptPage, debugPromptPageCount - 1) * 40, Math.min(debugPromptPage, debugPromptPageCount - 1) * 40 + 40);
+
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get('debug') !== 'true') return;
+    let active = true;
+    setDebugPromptMode(true);
+    setDebugPromptPanelOpen(true);
+    setDebugPromptLoading(true);
+    void import('./debug-prompt-catalog').then(({ debugPromptCatalog }) => {
+      if (active) setDebugPrompts(debugPromptCatalog);
+    }).catch(() => {
+      if (active) setDebugPrompts([]);
+    }).finally(() => {
+      if (active) setDebugPromptLoading(false);
+    });
+    return () => { active = false; };
+  }, []);
+
+  function fillDebugPrompt(prompt: string) {
+    setQuery(prompt);
+    setAnswer(null);
+    setError('');
+    setProductPrompt(null);
+    setProcurementPrompt(null);
+    setCustomerBirthdayPrompt(null);
+    if (documentFile) setConsented(false);
+    inputRef.current?.focus();
+  }
 
   async function loadTenantSession() {
     setSessionLoading(true);
@@ -509,32 +625,36 @@ export default function DiscoveryPage({ trainingOptions = { local: false, shared
     try { recognition.start(); } catch { setListening(false); setVoiceMessage('Voice search could not start.'); }
   }
 
-  function search() {
+  function search(promptOverride?: string) {
     if (documentFile) { void sendDocument(); return; }
+    const submittedQuery = (promptOverride ?? query).trim();
     // Customer birthday questions must leave the product-discovery path before
     // any jewelry or procurement fallback can retain/show catalog results.
-    if (isCustomerBirthdayPrompt(query)) {
+    if (isCustomerBirthdayPrompt(submittedQuery)) {
       setError('');
       setAnswer(null);
       setProductPrompt(null);
       setProcurementPrompt(null);
-      setCustomerBirthdayPrompt(query.trim());
+      setQuery(submittedQuery);
+      setCustomerBirthdayPrompt(submittedQuery);
       return;
     }
-    if (isProcurementPrompt(query)) {
+    if (isProcurementPrompt(submittedQuery) && !isPoOutstandingPrompt(submittedQuery)) {
       setError('');
       setAnswer(null);
       setProductPrompt(null);
       setCustomerBirthdayPrompt(null);
-      setProcurementPrompt(query.trim());
+      setQuery(submittedQuery);
+      setProcurementPrompt(submittedQuery);
       return;
     }
-    if (isProductCreationPrompt(query)) {
+    if (isProductCreationPrompt(submittedQuery)) {
       setError('');
       setAnswer(null);
       setProcurementPrompt(null);
       setCustomerBirthdayPrompt(null);
-      setProductPrompt(query.trim());
+      setQuery(submittedQuery);
+      setProductPrompt(submittedQuery);
       return;
     }
     setProcurementPrompt(null);
@@ -544,12 +664,13 @@ export default function DiscoveryPage({ trainingOptions = { local: false, shared
       setError('Please accept the AI chat notice below to continue.');
       return;
     }
-    if (!query.trim()) {
+    if (!submittedQuery) {
       inputRef.current?.focus();
       return;
     }
-    const message = query.trim();
-    const discoveryQuery = query === generatedFacetPromptRef.current
+    const message = submittedQuery;
+    setQuery(message);
+    const discoveryQuery = submittedQuery === generatedFacetPromptRef.current
       ? promptBeforeFacetsRef.current.trim()
       : message;
     setError('');
@@ -572,10 +693,23 @@ export default function DiscoveryPage({ trainingOptions = { local: false, shared
     return hasCreateVerb && hasProductSubject && hasExplicitCreationContext;
   }
 
+  function isPoOutstandingPrompt(value: string) {
+    const prompt = value.trim();
+    const entity = "[\\w&'-]+(?:\\s+[\\w&'-]+){0,2}";
+    const po = '(?:po|pos|purchase[-\\s]+orders?)';
+    const outstanding = '(?:out\\s+stand(?:ing)?|outstanding|unreceived|not\\s+received)';
+    return !/\b(?:approve|create|add|delete|remove|cancel|receive|update|edit)\b|อนุมัติ|สร้าง|เพิ่ม|ลบ|ยกเลิก|รับสินค้า/i.test(prompt)
+      && new RegExp(`^(?:${po}\\s+${outstanding}|${outstanding}\\s+${po}|${entity}\\s+${po}\\s+${outstanding}|${outstanding}\\s+${entity}\\s+${po})$`, 'i').test(prompt);
+  }
+
   function isCustomerBirthdayPrompt(value: string) {
     const prompt = value.trim();
     const birthdayCue = /\bbirthdays?\b|\bbirth\s*date\b|\bdate\s+of\s+birth\b|\bborn\b|\bhow\s+old\b|\bage\b|วันเกิด|เกิดวันที่|เกิดเดือน|อายุ/i.test(prompt);
     if (!birthdayCue) return false;
+    const compactBirthday = /^(?:(?:customer\s+)?birthdays?|upcoming\s+birthdays?|birthdays?\s+(?:upcoming|coming\s+up)|birthdays?\s+(?:from\s+)?this\s+month\s+(?:onward|onwards|and\s+up)|วันเกิด(?:ลูกค้า)?|วันเกิด(?:ลูกค้า)?ที่กำลังจะมาถึง)$/i.test(prompt)
+      || /^(?:birthday|birthdays|born)\s+(?:today|tomorrow|yesterday|january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec|มกราคม|กุมภาพันธ์|มีนาคม|เมษายน|พฤษภาคม|มิถุนายน|กรกฎาคม|สิงหาคม|กันยายน|ตุลาคม|พฤศจิกายน|ธันวาคม)(?:\s+\d{1,4})?$/i.test(prompt)
+      || /^[\w'-]+(?:\s+[\w'-]+){0,2}\s+birthday$/i.test(prompt)
+      || /^birthday\s+[A-Za-z][\w'-]*(?:\s+[A-Za-z][\w'-]*){0,2}$/i.test(prompt);
     const explicitCustomer = /\bcustomers?\b|\bclient\b|\bwho\b|\bwhose\b|\banyone\b|\bpeople\b|ลูกค้า|ใคร/i.test(prompt);
     const namedPerson = /\bhow\s+old\s+is\s+.+/i.test(prompt)
       || /\b(?:give|show|find|when|what)\b.+(?:['’]s\s+)?(?:birthdays?|birth\s*date|date\s+of\s+birth|age)\b/i.test(prompt)
@@ -585,7 +719,7 @@ export default function DiscoveryPage({ trainingOptions = { local: false, shared
       || /วันเกิดของ|อายุของ/i.test(prompt);
     const productGift = /\b(?:gift|jewelry|jewellery|ring|necklace|earrings?|bracelet|pendant)\b/i.test(prompt)
       && !explicitCustomer;
-    return !productGift && (explicitCustomer || namedPerson);
+    return !productGift && (compactBirthday || explicitCustomer || namedPerson);
   }
 
   function isProcurementPrompt(value: string) {
@@ -593,10 +727,22 @@ export default function DiscoveryPage({ trainingOptions = { local: false, shared
     const hasPurchaseOrder = /\bpo(?:s)?\b(?:\s*[-#]?\s*\d+)?|\bpurchase[-\s]+orders?\b|ใบสั่งซื้อ/i.test(prompt);
     const hasInventory = /\binventory\b|\bstock\b|\binbound\b|\breceipt\b|รับสินค้า|รับของเข้า|ใบรับสินค้า/i.test(prompt);
     const hasSupplier = /\bsuppliers?\b|\bvendors?\b|ผู้ขาย/i.test(prompt);
-    const hasAction = /\b(?:create|add|register|activate|enable|make|new|check|search|find|show|list|display|view|get|receive|inspect|export|download|generate|save|provide|prepare|give)\b|สร้าง|เพิ่ม|ลงทะเบียน|เปิดใช้งาน|เปิด|ทำ|เช็ก|ตรวจ|ค้นหา|แสดงรายชื่อ|รับ|ส่งออก|ดาวน์โหลด/i.test(prompt);
+    const hasAction = /\b(?:create|add|register|activate|enable|make|new|check|search|find|show|list|display|view|get|receive|approve|inspect|export|download|generate|save|provide|prepare|give)\b|สร้าง|เพิ่ม|ลงทะเบียน|เปิดใช้งาน|เปิด|ทำ|เช็ก|ตรวจ|ค้นหา|แสดงรายชื่อ|รับ|อนุมัติ|ส่งออก|ดาวน์โหลด/i.test(prompt);
+    const shortPoMutation = /\b(?:approve|create|add|delete|remove|cancel|receive|activate|update|edit|submit)\b|อนุมัติ|สร้าง|เพิ่ม|ลบ|ยกเลิก|รับสินค้า/i.test(prompt);
+    const outstandingRead = !shortPoMutation
+      && /\b(?:po(?:s)?|purchase[-\s]+orders?)\b.{0,60}\b(?:out\s+stand(?:ing)?|outstanding|unreceived|not\s+received)\b|\b(?:out\s+stand(?:ing)?|outstanding|unreceived|not\s+received)\b.{0,60}\b(?:po(?:s)?|purchase[-\s]+orders?)\b/i.test(prompt)
+      && !/\b(?:pdf|xlsx|excel|spreadsheet|docx|word|export|download|generate|save|create)\b/i.test(prompt);
+    // GIS PO Outstanding has its own verified table route in discovery. It is
+    // a read-only lookup, not the PO creation/approval conversation flow.
+    if (outstandingRead) return false;
+    const shortPoStatus = '(?:pending|awaiting|unapproved|approved|completed|complete|cancelled|canceled)';
+    const shortPoEntity = "[\\w&'-]+(?:\\s+[\\w&'-]+){0,2}";
+    const shortReadOnlyPo = !shortPoMutation && new RegExp(
+      `^(?:po|pos|purchase orders?|(?:${shortPoStatus})\\s+po(?:s)?|po(?:s)?\\s+(?:${shortPoStatus}|status|list|details|totals)|${shortPoEntity}\\s+po(?:s)?|${shortPoEntity}\\s+${shortPoStatus}\\s+po(?:s)?|${shortPoStatus}\\s+${shortPoEntity}\\s+po(?:s)?)$`, 'i',
+    ).test(prompt.trim());
     // A file request belongs in the in-chat procurement flow even when it is
     // the first message; the assistant can ask which PO set if scope is absent.
-    return (hasAction && (hasPurchaseOrder || hasInventory || hasSupplier))
+    return shortReadOnlyPo || (hasAction && (hasPurchaseOrder || hasInventory || hasSupplier))
       || isDocumentRequestHint(prompt)
       || (/\b(?:pdf|xlsx|excel|spreadsheet|docx|word)\b|(?:ไฟล์\s*pdf|พีดีเอฟ|เอ็กเซล|เอกเซล)/i.test(prompt)
         && (hasPurchaseOrder || hasSupplier));
@@ -764,7 +910,90 @@ export default function DiscoveryPage({ trainingOptions = { local: false, shared
 
       {pending && <p className="shopping-loading" role="status"><LoaderCircle size={16} className="spin" /> Finding the right pieces for you…</p>}
       {answer && <section className="catalog-results" aria-live="polite" aria-label="Search results">
-        {answer.products.length === 0 && answer.answer && <p className="catalog-answer">{answer.answer}</p>}
+        {answer.products.length === 0 && answer.answer && !answer.salesReport && !answer.purchaseOrders && !answer.outstandingPurchaseOrders && !answer.exchangeTransactions && <p className="catalog-answer">{answer.answer}</p>}
+        {answer.promptSuggestions.length > 0 && <section className="prompt-suggestions" aria-label="Suggested prompts">
+          <p>Did you mean?</p>
+          <div>{answer.promptSuggestions.map((suggestion) => <button key={suggestion} type="button" disabled={pending}
+            onClick={() => search(suggestion)}>{suggestion}<ArrowRight size={14} /></button>)}</div>
+        </section>}
+        {answer.salesReport && <section className="sales-report-result" aria-label={salesReportNames[answer.salesReport.report_type] ?? 'GIS sales report'}>
+          <div className="sales-report-heading">
+            <div><span>GIS SALES REPORT · READ ONLY</span><h2>{salesReportNames[answer.salesReport.report_type] ?? 'Sales report'}</h2></div>
+            <span>{reportCell(answer.salesReport.pagination?.total ?? answer.salesReport.data.length)} rows</span>
+          </div>
+          {Boolean(answer.salesReport.totals && typeof answer.salesReport.totals === 'object' && Object.keys(answer.salesReport.totals as object).length > 0) &&
+            <dl className="sales-report-totals">{Object.entries(answer.salesReport.totals as Record<string, unknown>).slice(0, 8).map(([key, value]) =>
+              <div key={key}><dt>{reportLabel(key)}</dt><dd>{reportCell(value)}</dd></div>)}</dl>}
+          <SalesReportChart rows={answer.salesReport.data} />
+          {answer.salesReport.data.length ? <div className="sales-report-table-wrap"><table className="sales-report-table">
+            <thead><tr>{Object.keys(answer.salesReport.data[0]).filter((key) => key.trim().toLowerCase() !== 'children').map((key) => <th key={key}>{reportLabel(key)}</th>)}</tr></thead>
+            <tbody>{answer.salesReport.data.map((row, rowIndex) => <tr key={rowIndex}>
+              {Object.keys(answer.salesReport!.data[0]).filter((key) => key.trim().toLowerCase() !== 'children').map((key) => <td key={key}><SalesReportCell column={key} value={row[key]} /></td>)}
+            </tr>)}</tbody>
+          </table></div> : <p className="sales-report-empty">No records were returned for this report period.</p>}
+          {answer.salesReport.pagination && <p className="sales-report-pagination">Page {reportCell(answer.salesReport.pagination.page ?? 1)} · {reportCell(answer.salesReport.pagination.total ?? answer.salesReport.data.length)} total records</p>}
+          <p className="sales-report-source">Report data retrieved from the tenant’s GIS through its approved MCP connection.</p>
+        </section>}
+        {answer.outstandingPurchaseOrders && <section className="sales-report-result" aria-label="PO outstanding results">
+          <div className="sales-report-heading"><div><span>GIS PURCHASE · READ ONLY</span><h2>PO outstanding</h2></div>
+            <span>{answer.outstandingPurchaseOrders.total} POs</span></div>
+          {answer.outstandingPurchaseOrders.rows.length > 0 ? <div className="sales-report-table-wrap"><table className="sales-report-table">
+            <thead><tr><th>PO</th><th>Supplier</th><th>Location</th><th>Date</th><th>Delivery</th><th>Remaining qty</th><th>Remaining amount</th><th>Status</th></tr></thead>
+            <tbody>{answer.outstandingPurchaseOrders.rows.map((row, index) => <tr key={`${row.po_no}-${index}`}>
+              <td>{row.po_no || '—'}</td><td>{row.supplier_name || '—'}</td><td>{row.location_name || '—'}</td>
+              <td>{outstandingDate(row.transaction_date)}</td><td>{outstandingDate(row.delivery_date)}</td>
+              <td>{row.outstanding_quantity ?? '—'}</td><td>{row.outstanding_amount ?? '—'}</td><td>{row.status || '—'}</td>
+            </tr>)}</tbody>
+          </table></div> : <p className="sales-report-empty">No outstanding purchase orders were found.</p>}
+        </section>}
+        {answer.purchaseOrders && <section className="sales-report-result" aria-label="GIS purchase orders">
+          <div className="sales-report-heading"><div><span>GIS PURCHASE · READ ONLY</span>
+            <h2>{answer.purchaseOrders.statusFilter === 3 ? 'Approved purchase orders' : 'Purchase orders'}</h2></div>
+            <span>{answer.purchaseOrders.total} POs</span></div>
+          {answer.purchaseOrders.rows.length > 0 ? <div className="sales-report-table-wrap"><table className="sales-report-table">
+            <thead><tr><th>PO</th><th>Date</th><th>Supplier</th><th>Location</th><th>Items</th><th>Total</th><th>Status</th></tr></thead>
+            <tbody>{answer.purchaseOrders.rows.map((row, index) => <tr key={`${row.po_no}-${index}`}>
+              <td>{row.po_no || '—'}</td><td>{outstandingDate(row.transaction_date ?? '')}</td>
+              <td>{row.supplier_name || '—'}</td><td>{row.location_name || '—'}</td>
+              <td>{row.line_count}{row.lines.length > 0 && <ul className="purchase-order-line-list">
+                {row.lines.slice(0, 3).map((line, lineIndex) => <li key={`${line.sku ?? line.name ?? 'item'}-${lineIndex}`}>
+                  {line.name || line.sku || 'Item'}{line.ordered_quantity !== null ? ` · qty ${reportCell(line.ordered_quantity)}` : ''}
+                </li>)}
+                {row.lines.length > 3 && <li>+{row.lines.length - 3} more items</li>}
+              </ul>}</td>
+              <td>{row.total_amount !== null ? `${reportCell(row.total_amount)}${row.currency ? ` ${row.currency}` : ''}` : '—'}</td>
+              <td>{row.status.name || (row.status.code === 3 ? 'approved' : reportCell(row.status.code))}</td>
+            </tr>)}</tbody>
+          </table></div> : <p className="sales-report-empty">
+            {answer.purchaseOrders.statusFilter === 3 ? 'No approved purchase orders were found.' : 'No purchase orders were found.'}
+          </p>}
+          {answer.purchaseOrders.total > answer.purchaseOrders.rows.length && <p className="sales-report-pagination">
+            Showing {answer.purchaseOrders.rows.length} of {answer.purchaseOrders.total} purchase orders.
+          </p>}
+          <p className="sales-report-source">Read-only records retrieved from this tenant’s GIS through its approved MCP connection.</p>
+        </section>}
+        {answer.exchangeTransactions && <section className="sales-report-result" aria-label="GIS Exchange transactions">
+          <div className="sales-report-heading"><div><span>GIS EXCHANGE · READ ONLY</span><h2>Exchange transactions</h2></div>
+            <span>{reportCell(answer.exchangeTransactions.pagination.total_transactions ?? answer.exchangeTransactions.rows.length)} transactions</span></div>
+          {answer.exchangeTransactions.rows.length > 0 ? <div className="sales-report-table-wrap"><table className="sales-report-table">
+            <thead><tr><th>Exchange #</th><th>Date</th><th>SKU</th><th>Stock ID</th><th>Metal</th><th>Stones</th><th>Size</th><th>Qty</th><th>Unit price</th><th>Line amount</th><th>Location</th><th>Customer</th><th>Cashier</th></tr></thead>
+            <tbody>{answer.exchangeTransactions.rows.map((row, index) => <tr key={`${String(row.transaction_number ?? 'exchange')}-${index}`}>
+              <td>{reportCell(row.transaction_number)}</td><td>{outstandingDate(String(row.date ?? ''))}</td>
+              <td>{reportCell(row.sku)}</td><td>{reportCell(row.stock_id)}</td><td>{reportCell(row.metal)}</td>
+              <td>{reportCell(row.stones)}</td><td>{reportCell(row.size)}</td><td>{reportCell(row.quantity)}</td>
+              <td>{reportCell(row.unit_price)}</td><td>{reportCell(row.line_amount)}</td><td>{reportCell(row.location)}</td>
+              <td>{reportCell(row.customer)}</td><td>{reportCell(row.cashier)}</td>
+            </tr>)}</tbody>
+          </table></div> : <p className="sales-report-empty">No Exchange transactions were found for the requested period.</p>}
+          {typeof answer.exchangeTransactions.pagination.total_pages === 'number' && answer.exchangeTransactions.pagination.total_pages > 1 &&
+            <p className="sales-report-pagination">Page {reportCell(answer.exchangeTransactions.pagination.page)} of {reportCell(answer.exchangeTransactions.pagination.total_pages)} · {reportCell(answer.exchangeTransactions.pagination.page_lines ?? answer.exchangeTransactions.rows.length)} line items shown</p>}
+          <p className="sales-report-source">Read-only records retrieved from this tenant’s GIS through its approved MCP connection.</p>
+        </section>}
+        {postAnswerFollowUps(answer, query).length > 0 && <section className="post-answer-follow-ups" aria-label="Related follow-up prompts">
+          <p>Continue with</p>
+          <div>{postAnswerFollowUps(answer, query).map((item) => <button key={item.prompt} type="button" disabled={pending}
+            onClick={() => search(item.prompt)}>{item.label}<ArrowRight size={14} /></button>)}</div>
+        </section>}
         {answer.products.length > 0 && <>
         <div className="catalog-results-head">
           <div><span>Showing ({visibleProducts.length})</span></div>
@@ -792,6 +1021,31 @@ export default function DiscoveryPage({ trainingOptions = { local: false, shared
       </section>}
 
       <footer className="shopping-footer">Thoughtful discoveries, guided by FaroAI</footer>
+
+      {debugPromptMode && <>
+        {!debugPromptPanelOpen ? <button className="debug-prompt-launcher" type="button" onClick={() => setDebugPromptPanelOpen(true)}>
+          Prompt tester · {debugPrompts.length || 801}
+        </button> : <aside className="debug-prompt-panel" aria-label="Debug prompt catalog">
+          <header className="debug-prompt-panel-header">
+            <div><strong>Prompt tester</strong><span>{debugPrompts.length || 801} prompts · click to fill, then submit manually</span></div>
+            <button type="button" aria-label="Minimize prompt tester" onClick={() => setDebugPromptPanelOpen(false)}>−</button>
+          </header>
+          <label className="sr-only" htmlFor="debug-prompt-filter">Filter prompt list</label>
+          <input id="debug-prompt-filter" className="debug-prompt-filter" value={debugPromptFilter}
+            onChange={(event) => { setDebugPromptFilter(event.target.value); setDebugPromptPage(0); }} placeholder="Filter by prompt or module…" />
+          <div className="debug-prompt-list" aria-live="polite">
+            {debugPromptLoading ? <p className="debug-prompt-empty">Loading prompt catalog…</p> : visibleDebugPrompts.length ? visibleDebugPrompts.map((item) =>
+              <button key={item.id} type="button" className="debug-prompt-option" onClick={() => fillDebugPrompt(item.prompt)} title="Fill the search box; this will not submit automatically">
+                <span>{item.prompt}</span><small>{item.module}</small>
+              </button>) : <p className="debug-prompt-empty">No prompts match this filter.</p>}
+          </div>
+          <footer className="debug-prompt-pagination">
+            <span>{filteredDebugPrompts.length ? `${Math.min(debugPromptPage, debugPromptPageCount - 1) + 1} / ${debugPromptPageCount}` : '0 prompts'}</span>
+            <div><button type="button" disabled={debugPromptPage <= 0} onClick={() => setDebugPromptPage((page) => Math.max(0, page - 1))}>Previous</button>
+              <button type="button" disabled={debugPromptPage >= debugPromptPageCount - 1} onClick={() => setDebugPromptPage((page) => Math.min(debugPromptPageCount - 1, page + 1))}>Next</button></div>
+          </footer>
+        </aside>}
+      </>}
 
       {activeProduct && <div className="product-drawer-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setActiveProduct(null); }}>
         <aside className="product-option-drawer" role="dialog" aria-modal="true" aria-label={`${activeProduct.name ?? 'Jewelry'} options`}>

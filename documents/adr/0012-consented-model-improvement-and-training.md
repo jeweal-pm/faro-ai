@@ -1,10 +1,11 @@
 # ADR-0012: Consent-gated RAG improvement and model training
 
-- **Status:** Accepted (local execution superseded by [ADR-0022](0022-local-fine-tuning-runner.md))
+- **Status:** Accepted for tenant-local paths; shared-learning portions superseded by [ADR-0066](0066-tenant-isolated-learning-only.md); local execution superseded by [ADR-0022](0022-local-fine-tuning-runner.md)
 - **Date:** 2026-10-14
 - **Deciders:** FaroAI product owner
 - **Supersedes:** The data collection and learning proposal in [ADR-0007](0007-from-3rdparty-to-localllm.md)
 - **Related:** [ADR-0002 Qdrant](0002-use-qdrant-for-embed-db.md), [ADR-0003 tenant isolation](0003-use-tenant-id-for-design.md), [ADR-0008 Python worker](0008-use-phyton-for-service-worker.md), [ADR-0010 Backoffice and deployment modes](0010-platform-backoffice-and-deployment-modes.md), [ADR-0011 Jev model selection](0011-jev-selects-tenant-approved-models.md)
+- **Supersession:** Shared or central learning options in this ADR are superseded by [ADR-0066](0066-tenant-isolated-learning-only.md). Tenant-local paths remain in force.
 
 ## Context
 

@@ -22,6 +22,7 @@ try {
     const tenantId = tenant.rows[0]?.id;
     if (!tenantId) throw new Error('Tenant could not be created.');
     await client.query('INSERT INTO tenant_credit_accounts(tenant_id,balance) VALUES($1,0) ON CONFLICT (tenant_id) DO NOTHING', [tenantId]);
+    await client.query('INSERT INTO tenant_reindex_credit_accounts(tenant_id) VALUES($1) ON CONFLICT (tenant_id) DO NOTHING', [tenantId]);
     await client.query(
       `INSERT INTO api_keys(tenant_id,key_hash,label,scopes) VALUES($1,$2,$3,$4)`,
       [tenantId, keyHash, 'initial server key', scopes],

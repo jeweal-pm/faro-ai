@@ -57,6 +57,17 @@ may need controlled init privileges; read-only/capability/user changes must fit 
 Postgres initialization variables/scripts do not reconfigure existing data volumes.
 Secrets require an application-supported reading mechanism, not just a Compose mount.
 
+## FaroAI staging deployment handoff
+
+For FaroAI staging release failures, read the current GitHub Actions workflow and
+`documents/spec/github-actions-cicd.md` first, then consult
+[the staging deployment lessons](references/faroai-staging-deployment.md). Devops owns
+workflow/release automation; infra owns runtime security and EC2/Compose readiness. Keep
+their IAM identities, secret sources, and responsibilities distinct. Use the existing
+manual staging workflow and its safe diagnostic mode; do not repeat a costly build/deploy
+until the prior SSM failure has a classified cause. Never print secret values or raw SSM
+output.
+
 ## Implement through the parent
 
 The parent serializes shared Docker/Compose/environment/manifest changes and delegates

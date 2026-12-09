@@ -12,6 +12,7 @@ from qdrant_client import models
 from redis import Redis
 
 from .app import clean_text, connection, ensure_collection, get_embedder, qdrant
+from .product_image_indexing import process_one_product_image_task
 from .settings import settings
 
 logger = logging.getLogger("faroai.worker")
@@ -384,7 +385,11 @@ def main() -> None:
                 logger.warning(json.dumps({"event": "learning_candidate_cleanup_failed", "error_type": type(error).__name__}))
             last_learning_cleanup = time.monotonic()
         try:
-            batches = client.xreadgroup(GROUP, consumer, {STREAM: ">"}, count=1, block=5000)
+            process_one_product_image_task()
+        except Exception as error:
+            logger.warning(json.dumps({"event": "product_image_worker_cycle_failed", "error_type": type(error).__name__}))
+        try:
+            batches = client.xreadgroup(GROUP, consumer, {STREAM: ">"}, count=1, block=1000)
             for _, entries in batches:
                 for message_id, fields in entries:
                     tenant_id = fields.get("tenant_id", "")

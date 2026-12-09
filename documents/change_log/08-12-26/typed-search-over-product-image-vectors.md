@@ -1,0 +1,10 @@
+# Typed product search over reindexed image vectors
+
+- Date: 2026-12-08 (Asia/Bangkok)
+- Scope: local FaroAI only. Product image reindexing previously supported image-to-image lookup only; typed product searches did not query the indexed image collection.
+- Implemented: after the approved GIS `search_products` route and Product View check, FaroAI embeds the bounded product query with the active image model, queries Qdrant with tenant/model filters, and runs that path alongside normal GIS text search. Only Qdrant candidates missing from the ordinary GIS result are hydrated through tenant-approved GIS SKU lookups (at most four parallel calls with a ten-second wait cap); they are accepted only when the returned GIS product ID matches the Qdrant candidate. GIS remains authoritative for every displayed product.
+- Implemented: the internal Gateway endpoint uses a freshly verified OpenRouter input-token price within the configured input-price cap. A dispatched text embedding is billed through the existing ordinary model-request credit; reindex credits are unchanged. A bounded 5-minute process-local cache stores only vectors under tenant/model/query-digest keys. Lookup failures fall back to regular GIS text search.
+- Latency and billing guard: vector retrieval overlaps the normal GIS search; candidate-specific GIS reads happen only for missing results and are capped at four parallel calls with a ten-second wait. Ambiguous gateway timeouts keep the reserved request credit settled because provider dispatch may have happened.
+- Constraints: candidate hydration is best-effort because GIS `search_products` has no exact ID/SKU filter and returns at most ten lexical matches. The change does not edit `jw-gis-backend`; the GIS agent review and its answer are recorded at `chat_log/team_agent_qa/2026-12-08-09-27-gis-mcp-text-image-retrieval.md`.
+- Documentation: updated product image search spec and ADR-0070; added ADR-0071.
+- Verification: no tests, builds, live GIS calls, OpenRouter requests, pushes, or deployments were run as part of this change.

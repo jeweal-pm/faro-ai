@@ -1,4 +1,4 @@
-## Implementation status (2026-11-12)
+## Implementation status (2026-11-29)
 
 FaroAI's customer-birthday lookup accepts full and abbreviated English/Thai month names,
 month/day dates, day-first numeric dates (`DD/MM`), ISO dates, Gregorian birth years,
@@ -13,6 +13,7 @@ Try prompts such as:
 - `Who has a birthday on 12/06?` (day/month)
 - `Find customers born on 1990-06-12.` (ISO date)
 - `Show customers born in June.`
+- `birthdays` (customers whose birthday is in the current month)
 - `Show customers born in FEB.`
 - `Show customers born in June 1990.`
 - `Who has a birthday today?`

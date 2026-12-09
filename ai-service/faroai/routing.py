@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import hashlib
 import hmac
 import json
@@ -20,6 +21,22 @@ from mcp.client.streamable_http import streamable_http_client
 from psycopg.rows import dict_row
 
 from .mcp_products import parse_mcp_product_result_details
+from .sales_reports import (
+    REPORT_TYPES,
+    SALES_OVERVIEW_REPORT_TYPES,
+    detect_sales_report_type,
+    is_sales_overview_prompt,
+)
+from .short_prompts import (
+    expand_short_po_prompt,
+    is_bare_po_module_prompt,
+    is_po_outstanding_request,
+    parse_compact_po_list_status,
+    parse_po_outstanding_supplier,
+    parse_short_po_supplier_query,
+    parse_short_product_price,
+)
+from .exchange_prompts import parse_exchange_prompt
 from .base_skills import SkillRegistryError, get_base_skills
 from .settings import settings
 
@@ -29,11 +46,68 @@ logger = logging.getLogger("faroai.routing")
 class McpToolReturnedError(RuntimeError):
     """An MCP tool returned isError=true (distinct from a transport failure)."""
 
-_PRODUCT_TERMS = re.compile(
-    r"\b(ring|rings|necklace|necklaces|earring|earrings|pendant|bracelet|jewelry|jewellery|"
-    r"diamond|gold|silver|engagement|wedding band)\b|แหวน|สร้อย|ต่างหู|จี้|กำไล|เครื่องประดับ",
-    re.IGNORECASE,
+
+# These operations are explicitly read-only. Only these may be retried after a
+# connection/timeout failure; write tools must never be replayed automatically.
+READ_ONLY_MCP_TOOLS = frozenset({
+    "authorize_gis_module_view", "search_products", "get_sales_report",
+    "get_inventory_stock", "search_purchase_orders", "search_outstanding_purchase_orders",
+    "get_purchase_order", "search_suppliers", "get_supplier", "search_customers",
+    "get_product_master_data", "search_locations", "get_location", "search_po_products",
+    "preview_purchase_order", "preview_inventory_receipt", "get_mcp_bulk_job_status",
+    "search_exchange_transactions",
+})
+
+# Read-only GIS calls can be retried safely when the MCP transport fails before
+# returning a tool result. A bounded backoff lets transient socket/tunnel resets
+# recover without replaying any write operation.
+READ_ONLY_MCP_ATTEMPTS = 4
+READ_ONLY_MCP_RETRY_DELAYS = (0.35, 0.8, 1.5)
+
+
+def _wait_before_read_retry(attempt: int) -> None:
+    delay_index = min(max(attempt, 0), len(READ_ONLY_MCP_RETRY_DELAYS) - 1)
+    time.sleep(READ_ONLY_MCP_RETRY_DELAYS[delay_index])
+
+_TRANSIENT_MCP_MESSAGE_PARTS = (
+    "temporarily unavailable", "database connection is unavailable", "could not be read",
+    "connection reset", "connection refused", "timed out", "timeout",
 )
+
+
+def _mcp_error_payload(result: Any) -> dict[str, Any] | None:
+    """Read an MCP error envelope for classification only; never return its text."""
+    structured = getattr(result, "structuredContent", None)
+    if isinstance(structured, dict):
+        return structured
+    for item in getattr(result, "content", []):
+        if getattr(item, "type", None) != "text":
+            continue
+        raw = getattr(item, "text", None)
+        if not isinstance(raw, str) or len(raw) > 4000:
+            continue
+        try:
+            value = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(value, dict):
+            return value
+    return None
+
+
+def _is_transient_mcp_result_error(result: Any) -> bool:
+    payload = _mcp_error_payload(result)
+    if not payload:
+        return False
+    # GIS currently returns a user-safe error string for some tool failures.
+    # Inspect it only to identify transient failures; never log or return it.
+    message = payload.get("error")
+    if not isinstance(message, str):
+        return False
+    normalized = message.casefold()
+    return any(part in normalized for part in _TRANSIENT_MCP_MESSAGE_PARTS)
+
+from .jewelry_terms import PRODUCT_TERM_PATTERN as _PRODUCT_TERMS
 _NON_SHOPPING_PRODUCT_QUESTION = re.compile(
     r"\b(how to clean|how do i clean|what is|how does|care for|repair|resize|sizing)\b",
     re.IGNORECASE,
@@ -97,6 +171,74 @@ def available_mcp_sources(tenant_id: str) -> list[dict[str, Any]]:
 
 def _is_product_discovery_query(message: str) -> bool:
     return bool(_PRODUCT_TERMS.search(message)) and not _NON_SHOPPING_PRODUCT_QUESTION.search(message)
+
+
+def is_product_discovery_query(message: str) -> bool:
+    """Share the router's shopping cue check with the short-prompt gate."""
+    return _is_product_discovery_query(message)
+
+
+def normalize_compact_product_query(message: str) -> str:
+    """Correct one-word category typos without maintaining typo aliases."""
+    token = message.casefold()
+    if not re.fullmatch(r"[a-z]{4,16}", token):
+        return message
+    categories = (
+        "ring", "rings", "necklace", "necklaces", "earring", "earrings",
+        "pendant", "bracelet", "diamond", "gold", "silver",
+    )
+    if token in categories:
+        return message
+    close = difflib.get_close_matches(token, categories, n=2, cutoff=0.75)
+    if len(close) != 1 or abs(len(token) - len(close[0])) > 1:
+        return message
+    return close[0]
+
+
+def is_simple_po_read_prompt(message: str) -> bool:
+    """Recognize plain PO list/detail requests before the general Jev router."""
+    has_po = bool(re.search(r"\b(?:po(?:s)?|purchase[-\s]+orders?)\b|ใบสั่งซื้อ", message, re.I))
+    has_read = bool(re.search(
+        r"\b(?:search|find|show|list|check|display|view|get|lookup|look\s*up)\b|"
+        r"ค้นหา|ค้น|แสดง|ดู|ตรวจ",
+        message, re.I,
+    ))
+    active_message = re.sub(
+        r"\b(?:do\s+not|don't|dont|never|without)\b[^.!?\n]{0,180}"
+        r"\b(?:create|add|approve|cancel|receive|delete|remove|update|edit)\b[^.!?\n]*|"
+        r"(?:ห้าม|อย่า|ไม่ต้อง|ไม่ต้องการ)[^.!?\n]{0,120}(?:สร้าง|เพิ่ม|อนุมัติ|ยกเลิก|รับสินค้า|ลบ|แก้ไข)[^.!?\n]*",
+        " ", message, flags=re.I,
+    )
+    has_write = bool(re.search(
+        r"\b(?:create|add|approve|cancel|receive|delete|remove|update|edit)\b|"
+        r"สร้าง|เพิ่ม|อนุมัติ|ยกเลิก|รับสินค้า|ลบ|แก้ไข",
+        active_message, re.I,
+    ))
+    analytical = bool(re.search(
+        r"\b(?:how\s+many|count|calculate|sum|average|filter|compare|under|below|less\s+than|"
+        r"more\s+than|above|greater\s+than|sort\s+by|group\s+by)\b|"
+        r"น้อยกว่า|มากกว่า|ต่ำกว่า|สูงกว่า|คำนวณ|เปรียบเทียบ|กรอง",
+        message, re.I,
+    ))
+    return has_po and has_read and not has_write and not analytical
+
+
+def _natural_po_supplier_query(message: str) -> str:
+    """Extract an explicit supplier phrase from a simple read-only PO request."""
+    value = re.sub(r"\bPO-[A-Z0-9]+(?:-[A-Z0-9]+)*\b", " ", message, flags=re.I)
+    value = re.sub(
+        r"\b(?:please|search|find|show|list|check|display|view|get|lookup|look\s*up|"
+        r"pending|awaiting|unapproved|approved|approval|completed|complete|cancelled|canceled|"
+        r"purchase\s+orders?|POs?|PO|status|details?|lines?|line|items?|number|date|quantities?|qty|"
+        r"prices?|unit|total|amount|and|the|a|an|for|from|of|with|their|its|each|supplier|vendor|"
+        r"that|are|is|was|were|be|has|have|in|on|at)\b|"
+        r"ค้นหา|ค้น|แสดง|ดู|ตรวจ|รายการ|ใบสั่งซื้อ|รออนุมัติ|ยังไม่อนุมัติ|อนุมัติแล้ว|"
+        r"เสร็จสิ้น|ยกเลิก|ของ|ที่|วันที่|จำนวน|ราคา|ยอดรวม|สถานะ",
+        " ", value, flags=re.I,
+    )
+    value = re.sub(r"(?<=\w)[’']s\b", " ", value, flags=re.I)
+    value = re.sub(r"[^\w\u0E00-\u0E7F&'-]+", " ", value, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", value).strip()[:120]
 
 
 def _requires_product_recommendation(message: str) -> bool:
@@ -181,7 +323,13 @@ def _route_from_jev(
             route_id = f"{source_id}:{tool_name}"
             source_by_route[route_id] = (source_id, tool_name)
             label = _clean_text(str(source.get("name") or "MCP source"), 100)
-            mcp_criteria[route_id] = f"Use approved tool {tool_name} from {label}."
+            if tool_name == "get_sales_report":
+                mcp_criteria[route_id] = (
+                    f"Use approved read-only GIS sales report tool get_sales_report from {label} for one of its ten report menus. "
+                    "Do not use it for product catalog search or write operations."
+                )
+            else:
+                mcp_criteria[route_id] = f"Use approved tool {tool_name} from {label}."
 
     candidate_ids: set[str] = set()
     candidate_criteria: dict[str, str] = {"none": "No generated response model is required."}
@@ -208,7 +356,7 @@ def _route_from_jev(
             "criteria": {
                 "product": "Find or recommend jewelry products from the live catalog.",
                 "knowledge": "Answer from approved indexed knowledge.",
-                "live": "Get current business information from an approved live MCP tool.",
+                "live": "Get current business information from an approved live MCP tool, including retrieving an existing GIS sales report. Sales report questions are read-only business data queries, not product discovery.",
                 "chat": "A conversational response that does not require live catalog lookup.",
             },
         },
@@ -232,6 +380,15 @@ def _route_from_jev(
             "criteria": candidate_criteria,
         },
     }
+    report_routes = [key for key, (_source_id, tool_name) in source_by_route.items() if tool_name == "get_sales_report"]
+    if report_routes:
+        questions["sales_report_type"] = {
+            "type": "choice",
+            "instructions": "If the user asks for one of the GIS sales report menus, choose its report type. Otherwise choose none.",
+            "criteria": {"none": "This is not a request for one of the supported sales reports.", **{
+                report_type: f"Use GIS report type {report_type}." for report_type in REPORT_TYPES
+            }},
+        }
     # Only published read-only skills enter this decision. The choice cannot
     # authorize a source, tool, model, tenant, or mutation.
     try:
@@ -306,6 +463,15 @@ def _route_from_jev(
         elif not isinstance(skill_id, str) or skill_id not in skill_choices:
             skill_id = "__invalid__"
 
+        report_answer = answers.get("sales_report_type", {})
+        report_type = report_answer.get("choice") if isinstance(report_answer, dict) else None
+        if not isinstance(report_type, str) or report_type not in REPORT_TYPES:
+            report_type = detect_sales_report_type(message)
+        if selected_route and selected_route[1] == "get_sales_report" and report_type:
+            return {"intent": "live", "source_id": selected_route[0], "tool": selected_route[1],
+                    "candidate_id": candidate_id, "decision_used": True, "skill_id": skill_id,
+                    "report_type": report_type}
+
         if intent == "product" and selected_route and selected_route[1] == "search_products":
             exclusion_answer = answers.get("excluded_stone_shape", {})
             selected_exclusion = exclusion_answer.get("choice") if isinstance(exclusion_answer, dict) else None
@@ -337,7 +503,8 @@ def _route_from_jev(
                     "skill_id": skill_id}
         if intent == "live" and selected_route:
             return {"intent": "live", "source_id": selected_route[0], "tool": selected_route[1],
-                    "candidate_id": candidate_id, "decision_used": True, "skill_id": skill_id}
+                    "candidate_id": candidate_id, "decision_used": True, "skill_id": skill_id,
+                    }
         return {"intent": intent, "source_id": None, "tool": None, "candidate_id": candidate_id,
                 "decision_used": True, "skill_id": skill_id}
     except Exception as error:
@@ -504,9 +671,318 @@ def choose_route(
     sources: list[dict[str, Any]],
     model_candidates: list[dict[str, Any]],
     decision_api_key: str,
+    catalog_probe: bool = False,
+    forced_sales_report_type: str | None = None,
 ) -> dict[str, Any]:
+    exchange_request = parse_exchange_prompt(message)
+    if exchange_request is not None:
+        if not exchange_request.get("supported"):
+            return {
+                "intent": "exchange_unsupported", "source_id": None,
+                "tool": None, "exchange_reason": exchange_request.get("reason"),
+                "candidate_id": None, "decision_used": False,
+            }
+        eligible = [
+            source for source in sources
+            if source.get("integration_key", "gis") == "gis"
+            and "search_exchange_transactions" in (source.get("allowed_tools") or [])
+        ]
+        if len(eligible) == 1:
+            source = eligible[0]
+            return {
+                "intent": "live",
+                "source_id": str(source.get("id") or source.get("source_id")),
+                "tool": "search_exchange_transactions",
+                "tool_arguments": exchange_request.get("filters", {"page": 1, "limit": 25}),
+                "exchange_kind": exchange_request.get("kind", "list"),
+                "candidate_id": None,
+                "decision_used": False,
+            }
+        return {
+            "intent": "exchange_unavailable", "source_id": None,
+            "tool": None, "candidate_id": None, "decision_used": False,
+        }
+
+    # GIS's Purchase → PO Outstanding view has specific semantics (approved
+    # orders with remaining receipt quantity). Never let Jev reinterpret this
+    # compact module query as a jewelry search or as pending approval.
+    if is_po_outstanding_request(message):
+        eligible = [
+            source for source in sources
+            if source.get("integration_key", "gis") == "gis"
+            and "search_outstanding_purchase_orders" in (source.get("allowed_tools") or [])
+        ]
+        if len(eligible) == 1:
+            source = eligible[0]
+            arguments: dict[str, Any] = {"limit": 20, "offset": 0}
+            supplier_query = parse_po_outstanding_supplier(message)
+            if supplier_query:
+                arguments["supplier_query"] = supplier_query
+            return {
+                "intent": "live",
+                "source_id": str(source.get("id") or source.get("source_id")),
+                "tool": "search_outstanding_purchase_orders",
+                "tool_arguments": arguments,
+                "candidate_id": None,
+                "decision_used": False,
+            }
+        return {
+            "intent": "po_outstanding_unavailable",
+            "source_id": None,
+            "tool": None,
+            "candidate_id": None,
+            "decision_used": False,
+        }
+
+    # These compact list/status forms are common module shortcuts. Resolve
+    # them before Jev or product discovery so ``po list`` and status-only PO
+    # prompts always call the read-only GIS PO search with the matching filter.
+    compact_po_list, compact_po_status = parse_compact_po_list_status(message)
+    if compact_po_list:
+        eligible = [
+            source for source in sources
+            if source.get("integration_key", "gis") == "gis"
+            and "search_purchase_orders" in (source.get("allowed_tools") or [])
+        ]
+        if len(eligible) == 1:
+            source = eligible[0]
+            arguments: dict[str, Any] = {"limit": 20, "offset": 0, "include_lines": True}
+            if compact_po_status is not None:
+                arguments["status"] = compact_po_status
+            return {
+                "intent": "live",
+                "source_id": str(source.get("id") or source.get("source_id")),
+                "tool": "search_purchase_orders",
+                "tool_arguments": arguments,
+                "candidate_id": None,
+                "decision_used": False,
+            }
+        return {
+            "intent": "po_read_unavailable",
+            "source_id": None,
+            "tool": None,
+            "candidate_id": None,
+            "decision_used": False,
+        }
+
+    # A module name by itself means the module's default read-only list view.
+    # Keep this deterministic and tenant-scoped; it must not fall through to
+    # Jev's general intent picker or the jewelry catalog.
+    if is_bare_po_module_prompt(message):
+        eligible = [
+            source for source in sources
+            if source.get("integration_key", "gis") == "gis"
+            and "search_purchase_orders" in (source.get("allowed_tools") or [])
+        ]
+        if len(eligible) == 1:
+            source = eligible[0]
+            return {
+                "intent": "live",
+                "source_id": str(source.get("id") or source.get("source_id")),
+                "tool": "search_purchase_orders",
+                "tool_arguments": {"limit": 20, "offset": 0, "include_lines": True},
+                "candidate_id": None,
+                "decision_used": False,
+            }
+        return {
+            "intent": "po_read_unavailable",
+            "source_id": None,
+            "tool": None,
+            "candidate_id": None,
+            "decision_used": False,
+        }
+
+    # The rest of the recognized compact PO reads (for example "PO pending",
+    # "PO details", and "PO totals") also belong to the PO module. Route them
+    # to GIS directly instead of asking Jev to classify them as product search
+    # or chat. Supplier-qualified forms are handled below so their supplier is
+    # first resolved to a GIS ID.
+    expanded_po = expand_short_po_prompt(message)
+    if expanded_po and not parse_short_po_supplier_query(message):
+        eligible = [
+            source for source in sources
+            if source.get("integration_key", "gis") == "gis"
+            and "search_purchase_orders" in (source.get("allowed_tools") or [])
+        ]
+        if len(eligible) == 1:
+            source = eligible[0]
+            status_match = re.search(r"\b(pending approval|approved|completed|cancelled)\b", expanded_po, re.I)
+            status_codes = {"pending approval": 2, "approved": 3, "completed": 1, "cancelled": 0}
+            arguments = {"limit": 20, "offset": 0, "include_lines": True}
+            if status_match:
+                arguments["status"] = status_codes[status_match.group(1).casefold()]
+            return {
+                "intent": "live",
+                "source_id": str(source.get("id") or source.get("source_id")),
+                "tool": "search_purchase_orders",
+                "tool_arguments": arguments,
+                "candidate_id": None,
+                "decision_used": False,
+            }
+        return {
+            "intent": "po_read_unavailable",
+            "source_id": None,
+            "tool": None,
+            "candidate_id": None,
+            "decision_used": False,
+        }
+
+    # Compact named PO prompts (e.g. "Born PO") use a safe two-step GIS read:
+    # resolve the supplier first, then query POs only with its GIS-returned ID.
+    supplier_query = parse_short_po_supplier_query(message)
+    if supplier_query:
+        expanded_po = expand_short_po_prompt(message) or ""
+        status_match = re.match(r"Show (pending approval|approved|completed|cancelled) purchase orders for ", expanded_po, re.I)
+        status_codes = {"pending approval": 2, "approved": 3, "completed": 1, "cancelled": 0}
+        eligible = [
+            source for source in sources
+            if source.get("integration_key", "gis") == "gis"
+            and {"search_suppliers", "search_purchase_orders"}.issubset(set(source.get("allowed_tools") or []))
+        ]
+        if len(eligible) == 1:
+            source = eligible[0]
+            return {
+                "intent": "po_supplier_read",
+                "source_id": str(source.get("id") or source.get("source_id")),
+                "supplier_query": supplier_query,
+                "supplier_status": status_codes.get(status_match.group(1).casefold()) if status_match else None,
+                "candidate_id": None,
+                "decision_used": False,
+            }
+        return {
+            "intent": "po_supplier_read_unavailable",
+            "source_id": None,
+            "tool": None,
+            "supplier_query": supplier_query,
+            "candidate_id": None,
+            "decision_used": False,
+        }
+
+    # Natural-language, read-only PO list requests should not be classified by
+    # the jewelry/product router (for example, "Show Ham's pending POs with
+    # item details"). Do this before Jev so an unavailable decision provider
+    # cannot turn a GIS lookup into a 502 or a catalog search.
+    if is_simple_po_read_prompt(message):
+        supplier_query = _natural_po_supplier_query(message)
+        status_match = re.search(
+            r"\b(?:pending(?:\s+approval)?|awaiting\s+approval|unapproved|approved|completed|complete|cancelled|canceled)\b",
+            message, re.I,
+        )
+        status_codes = {
+            "pending": 2, "pending approval": 2, "awaiting approval": 2, "unapproved": 2,
+            "approved": 3, "completed": 1, "complete": 1, "cancelled": 0, "canceled": 0,
+        }
+        status = status_codes.get(re.sub(r"\s+", " ", status_match.group(0).casefold())) if status_match else None
+        if supplier_query:
+            eligible = [
+                source for source in sources
+                if source.get("integration_key", "gis") == "gis"
+                and {"search_suppliers", "search_purchase_orders"}.issubset(set(source.get("allowed_tools") or []))
+            ]
+            if len(eligible) == 1:
+                source = eligible[0]
+                return {
+                    "intent": "po_supplier_read",
+                    "source_id": str(source.get("id") or source.get("source_id")),
+                    "supplier_query": supplier_query,
+                    "supplier_status": status,
+                    "candidate_id": None,
+                    "decision_used": False,
+                }
+            return {
+                "intent": "po_supplier_read_unavailable", "source_id": None, "tool": None,
+                "supplier_query": supplier_query, "candidate_id": None, "decision_used": False,
+            }
+        eligible = [
+            source for source in sources
+            if source.get("integration_key", "gis") == "gis"
+            and "search_purchase_orders" in (source.get("allowed_tools") or [])
+        ]
+        if len(eligible) == 1:
+            source = eligible[0]
+            arguments: dict[str, Any] = {"limit": 20, "offset": 0, "include_lines": True}
+            if status is not None:
+                arguments["status"] = status
+            po_number_match = re.search(r"\bPO-[A-Z0-9]+(?:-[A-Z0-9]+)*\b", message, re.I)
+            numeric_reference = re.search(
+                r"\b(?:po|purchase\s+order)\s+(?:number\s+|no\.?\s*|#\s*)?(\d{1,18})\b",
+                message,
+                re.I,
+            )
+            if po_number_match:
+                arguments["query"] = po_number_match.group(0)
+            elif numeric_reference:
+                arguments["query"] = numeric_reference.group(1)
+            return {
+                "intent": "live", "source_id": str(source.get("id") or source.get("source_id")),
+                "tool": "search_purchase_orders", "tool_arguments": arguments,
+                "candidate_id": None, "decision_used": False,
+            }
+        return {
+            "intent": "po_read_unavailable", "source_id": None, "tool": None,
+            "candidate_id": None, "decision_used": False,
+        }
+
+    price_query = parse_short_product_price(message)
+    if price_query:
+        eligible = [source for source in sources if "search_products" in (source.get("allowed_tools") or [])]
+        if len(eligible) == 1:
+            source = eligible[0]
+            return {"intent": "live", "source_id": str(source.get("id") or source.get("source_id")),
+                    "tool": "search_products", "candidate_id": None, "search_query": price_query,
+                    "search_filters": {}, "decision_used": False}
+
+    # Report menu labels are already a bounded, deterministic intent set. Resolve
+    # those labels before asking Jev so a generic response (e.g. "knowledge")
+    # cannot divert a supported GIS report into chat or jewelry discovery.
+    detected_report_type = detect_sales_report_type(message)
+    report_type = (
+        forced_sales_report_type
+        if forced_sales_report_type in REPORT_TYPES
+        and (is_sales_overview_prompt(message) or forced_sales_report_type == detected_report_type)
+        else detected_report_type
+    )
+    eligible_reports = [
+        source for source in sources
+        if source.get("integration_key", "gis") == "gis"
+        and "get_sales_report" in (source.get("allowed_tools") or [])
+    ]
+    if report_type or is_sales_overview_prompt(message):
+        if len(eligible_reports) == 1:
+            source = eligible_reports[0]
+            route = {"intent": "live", "source_id": str(source.get("id") or source.get("source_id")),
+                     "tool": "get_sales_report", "candidate_id": None, "decision_used": False}
+            if report_type:
+                route["report_type"] = report_type
+            else:
+                route["report_types"] = list(SALES_OVERVIEW_REPORT_TYPES)
+            return route
+        return {"intent": "sales_report_unavailable", "source_id": None, "tool": None,
+                "report_type": report_type, "report_types": list(SALES_OVERVIEW_REPORT_TYPES),
+                "candidate_id": None, "decision_used": False}
+
     decision = _route_from_jev(tenant_id, message, sources, model_candidates, decision_api_key)
     if decision is not None:
+        # Jev still chooses the model and facets, but an explicit jewelry
+        # lookup must reach the verified catalog. A "knowledge"/"chat"
+        # classification here previously returned an empty Qdrant answer
+        # without asking GIS even for a plain "ring" or "gold" search.
+        if (_is_product_discovery_query(message) or catalog_probe) and not (
+            decision.get("intent") == "live" and decision.get("tool") == "search_products"
+        ):
+            eligible = [source for source in sources if "search_products" in (source.get("allowed_tools") or [])]
+            if len(eligible) == 1:
+                excluded_shapes = _deterministic_shape_exclusions(message)
+                return {
+                    "intent": "live",
+                    "source_id": str(eligible[0].get("id") or eligible[0].get("source_id")),
+                    "tool": "search_products",
+                    "candidate_id": decision.get("candidate_id"),
+                    "search_query": _remove_excluded_shape_phrases(message, excluded_shapes),
+                    "search_filters": {"stone_shape_exclude": excluded_shapes},
+                    "decision_used": True,
+                    "skill_id": decision.get("skill_id"),
+                }
         return decision
 
     default = next((item for item in model_candidates if item.get("is_default")), None)
@@ -515,7 +991,7 @@ def choose_route(
             and default.get("provider") in {"ollama", "lmstudio"}):
         default_id = str(default.get("candidate_id"))
 
-    if _is_product_discovery_query(message):
+    if _is_product_discovery_query(message) or catalog_probe:
         eligible = [
             source for source in sources
             if "search_products" in (source.get("allowed_tools") or [])
@@ -539,7 +1015,9 @@ def choose_route(
 
 def call_live_tool(tenant_id: str, source: dict[str, Any], tool: str, message: str, lang: str,
                    filters: dict[str, Any] | None = None,
-                   legacy_message: str | None = None) -> dict[str, Any]:
+                   legacy_message: str | None = None,
+                   tool_arguments: dict[str, Any] | None = None,
+                   retry_read_only: bool = True) -> dict[str, Any]:
     if not source:
         return {"success": False, "text": "", "products": [], "products_valid": False,
                 "supported_filter_fields": [], "applied_filters": {}, "unmatched_filters": []}
@@ -551,16 +1029,29 @@ def call_live_tool(tenant_id: str, source: dict[str, Any], tool: str, message: s
                 "supported_filter_fields": [], "applied_filters": {}, "unmatched_filters": []}
     try:
         validate_mcp_endpoint(url)
-        attempts = 2 if tool == "search_products" else 1
+        attempts = READ_ONLY_MCP_ATTEMPTS if retry_read_only and tool in READ_ONLY_MCP_TOOLS else 1
         for attempt in range(attempts):
             try:
                 result, supported_filter_fields = asyncio.run(
                     _call_streamable_mcp(
                         url, api_key, auth_method, tool, message, lang, filters or {}, legacy_message,
                         tenant_id if source.get("integration_key") == "gis" else None,
+                        tool_arguments,
+                        str(source.get("actor_context") or "") if source.get("integration_key") == "gis" else "",
                     )
                 )
                 if getattr(result, "isError", False):
+                    if attempt + 1 < attempts and _is_transient_mcp_result_error(result):
+                        logger.warning(json.dumps({
+                            "event": "mcp_read_retry",
+                            "tenant_id": tenant_id,
+                            "source_id": str(source.get("id") or source.get("source_id") or ""),
+                            "tool": tool,
+                            "attempt": attempt + 2,
+                            "error_code": "mcp_transient_tool_error",
+                        }))
+                        _wait_before_read_retry(attempt)
+                        continue
                     raise McpToolReturnedError("mcp_tool_error")
                 break
             except Exception as error:
@@ -576,13 +1067,166 @@ def call_live_tool(tenant_id: str, source: dict[str, Any], tool: str, message: s
                     "attempt": attempt + 2,
                     "error_code": error_code,
                 }))
-                time.sleep(0.2)
+                _wait_before_read_retry(attempt)
         products, products_valid, filter_metadata = (
             parse_mcp_product_result_details(result) if tool == "search_products"
             else ([], False, {"applied_filters": {}, "unmatched_filters": []})
         )
         texts = [item.text for item in getattr(result, "content", [])
                  if getattr(item, "type", None) == "text" and isinstance(getattr(item, "text", None), str)]
+        report_data = None
+        exchange_data = None
+        outstanding_po_data = None
+        purchase_order_data = None
+        if tool == "get_sales_report":
+            structured = getattr(result, "structuredContent", None)
+            if not isinstance(structured, dict) and texts:
+                try:
+                    structured = json.loads(texts[0])
+                except (TypeError, json.JSONDecodeError):
+                    structured = None
+            if isinstance(structured, dict) and isinstance(structured.get("data"), list):
+                report_data = _bounded_report_payload(structured)
+        elif tool == "search_exchange_transactions":
+            structured = getattr(result, "structuredContent", None)
+            if not isinstance(structured, dict) and texts:
+                try:
+                    structured = json.loads("\n".join(texts))
+                except (TypeError, json.JSONDecodeError):
+                    structured = None
+            raw_transactions = structured.get("transactions") if isinstance(structured, dict) else None
+            pagination = structured.get("pagination") if isinstance(structured, dict) else None
+            if (isinstance(raw_transactions, list) and isinstance(pagination, dict)
+                    and isinstance(pagination.get("total_transactions"), int)
+                    and not isinstance(pagination.get("total_transactions"), bool)
+                    and pagination["total_transactions"] >= 0
+                    and isinstance(pagination.get("page"), int)
+                    and isinstance(pagination.get("total_pages"), int)):
+                rows: list[dict[str, Any]] = []
+                allowed_fields = {
+                    "transaction_number", "date", "sku", "stock_id", "metal", "stones", "size",
+                    "quantity", "unit_price", "line_amount", "location", "customer", "cashier",
+                }
+                for row in raw_transactions[:100]:
+                    if not isinstance(row, dict):
+                        continue
+                    safe_row: dict[str, Any] = {}
+                    for key in allowed_fields:
+                        value = row.get(key)
+                        if value is None or isinstance(value, (bool, int, float)):
+                            safe_row[key] = value
+                        elif isinstance(value, str):
+                            safe_row[key] = value[:200]
+                        elif key == "stones" and isinstance(value, list):
+                            safe_row[key] = ", ".join(
+                                str(item)[:80] for item in value[:12]
+                                if isinstance(item, (str, int, float))
+                            )[:200]
+                    rows.append(safe_row)
+                exchange_data = {
+                    "transaction_type": "exchange_order",
+                    "filters": structured.get("filters") if isinstance(structured.get("filters"), dict) else {},
+                    "transactions": rows,
+                    "pagination": {
+                        key: pagination.get(key)
+                        for key in ("page", "limit", "total_transactions", "page_transactions", "page_lines", "total_pages", "has_next", "has_prev")
+                        if isinstance(pagination.get(key), (int, bool))
+                    },
+                }
+        elif tool == "search_outstanding_purchase_orders":
+            structured = getattr(result, "structuredContent", None)
+            if not isinstance(structured, dict) and texts:
+                try:
+                    structured = json.loads(texts[0])
+                except (TypeError, json.JSONDecodeError):
+                    structured = None
+            if isinstance(structured, dict) and isinstance(structured.get("purchase_orders"), list):
+                rows = []
+                for row in structured["purchase_orders"][:100]:
+                    if not isinstance(row, dict):
+                        continue
+                    status = row.get("status") if isinstance(row.get("status"), dict) else {}
+                    status_code = status.get("code")
+                    # Do not display a result that violates the outstanding-PO
+                    # contract, even if a connector accidentally returns it.
+                    if str(status_code) != "3":
+                        continue
+                    rows.append({
+                        key: row.get(key)
+                        for key in (
+                            "id", "po_no", "status", "supplier_id", "supplier_name",
+                            "location_id", "location_name", "transaction_date", "delivery_date",
+                            "created_at", "outstanding_quantity", "outstanding_amount", "line_count",
+                        )
+                    })
+                outstanding_po_data = {
+                    "scope": "configured_organization",
+                    "search": structured.get("search"),
+                    "supplier": structured.get("supplier") if isinstance(structured.get("supplier"), dict) else None,
+                    "location_id": structured.get("location_id"),
+                    "offset": structured.get("offset", 0),
+                    "limit": structured.get("limit", 20),
+                    "total": structured.get("total", len(rows)),
+                    "result_count": len(rows),
+                    "supplier_resolution": structured.get("supplier_resolution"),
+                    "purchase_orders": rows,
+                }
+        elif tool == "search_purchase_orders":
+            structured = getattr(result, "structuredContent", None)
+            if not isinstance(structured, dict) and texts:
+                try:
+                    structured = json.loads(texts[0])
+                except (TypeError, json.JSONDecodeError):
+                    structured = None
+            if isinstance(structured, dict) and isinstance(structured.get("purchase_orders"), list):
+                rows = []
+                for record in structured["purchase_orders"][:20]:
+                    if not isinstance(record, dict):
+                        continue
+                    header = record.get("purchase_order") if isinstance(record.get("purchase_order"), dict) else record
+                    status = header.get("status") if isinstance(header.get("status"), dict) else {}
+                    totals = header.get("totals") if isinstance(header.get("totals"), dict) else {}
+                    line_count = record.get("line_count")
+                    raw_lines = record.get("lines") if isinstance(record.get("lines"), list) else []
+                    lines = []
+                    for line in raw_lines[:100]:
+                        if not isinstance(line, dict):
+                            continue
+                        lines.append({
+                            "name": str(line.get("name") or "")[:200] or None,
+                            "SKU": str(line.get("SKU") or "")[:100] or None,
+                            "ordered_quantity": line.get("ordered_quantity") if isinstance(line.get("ordered_quantity"), (int, float)) else None,
+                            "unit_price": line.get("unit_price") if isinstance(line.get("unit_price"), (int, float)) else None,
+                            "line_total": line.get("line_total") if isinstance(line.get("line_total"), (int, float)) else None,
+                        })
+                    details_complete = record.get("details_complete") is True
+                    total_amount = (round(sum(line["line_total"] for line in lines if isinstance(line.get("line_total"), (int, float))), 2)
+                                    if details_complete and all(isinstance(line.get("line_total"), (int, float)) for line in lines)
+                                    else None)
+                    rows.append({
+                        "po_no": str(header.get("po_no") or record.get("po_no") or "")[:80],
+                        "supplier_id": str(header.get("supplier_id") or record.get("supplier_id") or "")[:100] or None,
+                        "supplier_name": str(header.get("supplier_name") or record.get("supplier_name") or "")[:160] or None,
+                        "location_id": str(header.get("location_id") or record.get("location_id") or "")[:100] or None,
+                        "location_name": str(header.get("location_name") or record.get("location_name") or "")[:160] or None,
+                        "transaction_date": str(header.get("transaction_date") or record.get("transaction_date") or "")[:40] or None,
+                        "delivery_date": str(header.get("delivery_date") or record.get("delivery_date") or "")[:40] or None,
+                        "status": {
+                            "code": status.get("code"),
+                            "name": str(status.get("name") or "")[:60] or None,
+                        },
+                        "line_count": line_count if isinstance(line_count, int) and not isinstance(line_count, bool) else len(lines),
+                        "total_amount": total_amount,
+                        "currency": str(totals.get("currency") or header.get("currency") or "")[:12] or None,
+                        "details_complete": details_complete,
+                        "lines": lines,
+                    })
+                purchase_order_data = {
+                    "total": structured.get("total") if isinstance(structured.get("total"), int) else len(rows),
+                    "rows": rows,
+                    "offset": structured.get("offset", 0),
+                    "limit": structured.get("limit", 20),
+                }
         logger.info(json.dumps({"event": "mcp_tool_result_validated", "tenant_id": tenant_id,
                                 "source_id": str(source.get("id") or source.get("source_id") or ""),
                                 "tool": tool, "products_valid": products_valid,
@@ -592,15 +1236,53 @@ def call_live_tool(tenant_id: str, source: dict[str, Any], tool: str, message: s
                                 "unmatched_filter_count": len(filter_metadata["unmatched_filters"])}))
         return {"success": True, "text": _clean_text("\n".join(texts), 4000),
                 "products": products, "products_valid": products_valid,
+                "sales_report": report_data,
+                "exchange_transactions": exchange_data,
+                "outstanding_purchase_orders": outstanding_po_data,
+                "purchase_orders": purchase_order_data,
                 "supported_filter_fields": sorted(supported_filter_fields),
                 **filter_metadata}
     except Exception as error:
+        error_code = mcp_test_error_code(error)
         logger.warning(json.dumps({"event": "mcp_tool_failed", "tenant_id": tenant_id,
                                    "source_id": str(source.get("id") or source.get("source_id") or ""),
+                                   "tool": tool,
                                    "error_type": type(error).__name__,
-                                   "error_code": mcp_test_error_code(error)}))
+                                   "error_code": error_code}))
         return {"success": False, "text": "", "products": [], "products_valid": False,
-                "supported_filter_fields": [], "applied_filters": {}, "unmatched_filters": []}
+                "sales_report": None, "outstanding_purchase_orders": None,
+                "purchase_orders": None,
+                "supported_filter_fields": [], "applied_filters": {}, "unmatched_filters": [],
+                "error": error_code}
+
+
+def _bounded_report_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
+    report_type = payload.get("report_type")
+    rows = payload.get("data")
+    if report_type not in REPORT_TYPES or not isinstance(rows, list):
+        return None
+
+    def safe(value: Any, depth: int = 0) -> Any:
+        if depth > 4:
+            return None
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        if isinstance(value, str):
+            return value[:500]
+        if isinstance(value, list):
+            return [safe(item, depth + 1) for item in value[:100]]
+        if isinstance(value, dict):
+            return {str(key)[:80]: safe(item, depth + 1) for key, item in list(value.items())[:40]}
+        return str(value)[:500]
+
+    return {
+        "report_type": report_type,
+        "data": [safe(row) for row in rows[:100] if isinstance(row, dict)],
+        "summary": safe(payload.get("summary")),
+        "totals": safe(payload.get("totals")),
+        "filters": safe(payload.get("filters") or {}),
+        "pagination": safe(payload.get("pagination") or {}),
+    }
 
 
 def validate_mcp_endpoint(url: str) -> str:
@@ -662,7 +1344,7 @@ def _auth_headers(api_key: str, auth_method: str, endpoint_url: str = "") -> dic
 
 
 class GisTenantContextAuth(httpx.Auth):
-    """Sign each GIS MCP HTTP request with a one-time tenant assertion."""
+    """Sign each GIS MCP request with tenant context and opaque GIS actor context."""
 
     async def async_auth_flow(self, request: httpx.Request):
         secret = settings.gis_mcp_context_secret
@@ -680,12 +1362,17 @@ class GisTenantContextAuth(httpx.Auth):
         request.headers["X-FaroAI-Tenant-Timestamp"] = timestamp
         request.headers["X-FaroAI-Request-ID"] = request_id
         request.headers["X-FaroAI-Tenant-Signature"] = signature
+        if self.actor_context:
+            request.headers["X-FaroAI-GIS-Actor-Context"] = self.actor_context
         yield request
 
-    def __init__(self, tenant_id: str) -> None:
+    def __init__(self, tenant_id: str, actor_context: str = "") -> None:
         if not re.fullmatch(r"[0-9a-fA-F-]{36}", tenant_id):
             raise ValueError("invalid_faroai_tenant_id")
+        if actor_context and (len(actor_context) > 2048 or not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", actor_context)):
+            raise ValueError("invalid_gis_actor_context")
         self.tenant_id = tenant_id
+        self.actor_context = actor_context
 
 
 async def _list_streamable_mcp_tools(url: str, api_key: str, auth_method: str) -> list[str]:
@@ -737,10 +1424,12 @@ def list_approved_mcp_tool_specs(connection: dict[str, Any], permitted: set[str]
 async def _call_streamable_mcp(url: str, api_key: str, auth_method: str, tool: str,
                                message: str, lang: str, filters: dict[str, Any] | None = None,
                                legacy_message: str | None = None,
-                               tenant_id: str | None = None) -> tuple[Any, set[str]]:
+                               tenant_id: str | None = None,
+                               arguments_override: dict[str, Any] | None = None,
+                               actor_context: str = "") -> tuple[Any, set[str]]:
     client_options: dict[str, Any] = {"headers": _auth_headers(api_key, auth_method, url)}
     if tenant_id:
-        client_options["auth"] = GisTenantContextAuth(tenant_id)
+        client_options["auth"] = GisTenantContextAuth(tenant_id, actor_context)
     async with httpx.AsyncClient(**client_options,
                                  timeout=httpx.Timeout(15), follow_redirects=False,
                                  trust_env=False) as client:
@@ -750,7 +1439,22 @@ async def _call_streamable_mcp(url: str, api_key: str, auth_method: str, tool: s
             async with ClientSession(read_stream, write_stream) as session:
                 arguments: dict[str, Any] = {"query": message, "language": lang}
                 supported_filters: dict[str, Any] = {}
-                if filters or legacy_message:
+                if arguments_override is not None:
+                    available = await session.list_tools()
+                    selected_tool = next((item for item in available.tools if item.name == tool), None)
+                    input_schema = getattr(selected_tool, "inputSchema", None) if selected_tool else None
+                    properties = input_schema.get("properties", {}) if isinstance(input_schema, dict) else {}
+                    required = input_schema.get("required", []) if isinstance(input_schema, dict) else []
+                    if not isinstance(properties, dict) or any(key not in properties for key in arguments_override):
+                        raise ValueError("mcp_tool_schema_mismatch")
+                    if isinstance(required, list) and any(key not in arguments_override for key in required):
+                        raise ValueError("mcp_tool_required_argument_missing")
+                    arguments = dict(arguments_override)
+                    return await session.call_tool(tool, arguments=arguments), set(arguments_override)
+                # Plain searches use the stable query/language contract. Only
+                # structured filters need a schema check; listing all tools for
+                # every search adds an unnecessary remote MCP round trip.
+                if filters:
                     available = await session.list_tools()
                     selected_tool = next((item for item in available.tools if item.name == tool), None)
                     input_schema = getattr(selected_tool, "inputSchema", None) if selected_tool else None
@@ -783,10 +1487,11 @@ async def _call_streamable_mcp(url: str, api_key: str, auth_method: str, tool: s
 
 
 async def _call_streamable_mcp_operation(url: str, api_key: str, auth_method: str,
-                                        tool: str, arguments: dict[str, Any], tenant_id: str) -> Any:
+                                        tool: str, arguments: dict[str, Any], tenant_id: str,
+                                        actor_context: str = "") -> Any:
     """Call one fixed product-management tool after verifying it is advertised by GIS."""
     async with httpx.AsyncClient(headers=_auth_headers(api_key, auth_method, url),
-                                 auth=GisTenantContextAuth(tenant_id),
+                                 auth=GisTenantContextAuth(tenant_id, actor_context),
                                  timeout=httpx.Timeout(20), follow_redirects=False,
                                  trust_env=False) as client:
         async with streamable_http_client(url, http_client=client, terminate_on_close=True) as (
@@ -795,8 +1500,17 @@ async def _call_streamable_mcp_operation(url: str, api_key: str, auth_method: st
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
                 listed = await session.list_tools()
-                if tool not in {item.name for item in listed.tools}:
+                selected_tool = next((item for item in listed.tools if item.name == tool), None)
+                if selected_tool is None:
                     raise ValueError("mcp_tool_not_discovered")
+                input_schema = getattr(selected_tool, "inputSchema", None)
+                if isinstance(input_schema, dict):
+                    properties = input_schema.get("properties", {})
+                    required = input_schema.get("required", [])
+                    if isinstance(properties, dict) and any(key not in properties for key in arguments):
+                        raise ValueError("mcp_tool_schema_mismatch")
+                    if isinstance(required, list) and any(key not in arguments for key in required):
+                        raise ValueError("mcp_tool_required_argument_missing")
                 return await session.call_tool(tool, arguments=arguments)
 
 
@@ -814,26 +1528,67 @@ def call_approved_mcp_tool(tenant_id: str, connection: dict[str, Any], tool: str
     """Execute only a server-owned tool from the live GIS tools/list and tenant approval set."""
     if tool not in permitted or tool not in (connection.get("allowed_tools") or []):
         return {"success": False, "error": "tool_not_approved"}
-    try:
-        validate_mcp_endpoint(str(connection.get("endpoint_url") or ""))
-        result = asyncio.run(_call_streamable_mcp_operation(
-            str(connection["endpoint_url"]), str(connection.get("api_key") or ""),
-            str(connection.get("auth_method") or "bearer"), tool, arguments, tenant_id,
-        ))
-        is_error = bool(getattr(result, "isError", False))
-        structured = getattr(result, "structuredContent", None)
-        texts = [item.text for item in getattr(result, "content", [])
-                 if getattr(item, "type", None) == "text" and isinstance(getattr(item, "text", None), str)]
-        value: Any = structured
-        if value is None and texts:
-            try:
-                value = json.loads("\n".join(texts))
-            except json.JSONDecodeError:
-                value = None
-        if not isinstance(value, dict):
-            return {"success": False, "error": "mcp_tool_failed" if is_error else "mcp_response_invalid", "text": ""}
-        return {"success": True, "result": value}
-    except Exception as error:
-        logger.warning(json.dumps({"event": "mcp_product_operation_failed", "tenant_id": tenant_id,
-                                   "tool": tool, "error_type": type(error).__name__}))
-        return {"success": False, "error": "mcp_operation_failed", "text": ""}
+    retryable_errors = {"mcp_timeout", "mcp_connection_failed", "mcp_transport_error"}
+    attempts = READ_ONLY_MCP_ATTEMPTS if tool in READ_ONLY_MCP_TOOLS else 1
+    for attempt in range(attempts):
+        try:
+            validate_mcp_endpoint(str(connection.get("endpoint_url") or ""))
+            result = asyncio.run(_call_streamable_mcp_operation(
+                str(connection["endpoint_url"]), str(connection.get("api_key") or ""),
+                str(connection.get("auth_method") or "bearer"), tool, arguments, tenant_id,
+                str(connection.get("actor_context") or ""),
+            ))
+            is_error = bool(getattr(result, "isError", False))
+            structured = getattr(result, "structuredContent", None)
+            texts = [item.text for item in getattr(result, "content", [])
+                     if getattr(item, "type", None) == "text" and isinstance(getattr(item, "text", None), str)]
+            value: Any = structured
+            if value is None and texts:
+                try:
+                    value = json.loads("\n".join(texts))
+                except json.JSONDecodeError:
+                    value = None
+            if tool == "authorize_gis_module_view" and is_error and isinstance(value, dict):
+                # This control tool returns a structured denial/unavailable code as an
+                # MCP error result. Preserve only those two fixed codes; never surface
+                # arbitrary tool text to callers or logs.
+                code = value.get("error")
+                if code in {"gis_module_view_required", "gis_module_authorization_unavailable"}:
+                    return {"success": True, "result": {
+                        "authorized": False, "module": arguments.get("module"), "error": code,
+                    }}
+            if is_error:
+                if attempt + 1 < attempts and _is_transient_mcp_result_error(result):
+                    logger.warning(json.dumps({"event": "mcp_read_retry", "tenant_id": tenant_id,
+                                              "source_id": str(connection.get("source_id") or ""),
+                                              "tool": tool, "attempt": attempt + 2,
+                                              "error_code": "mcp_transient_tool_error"}))
+                    _wait_before_read_retry(attempt)
+                    continue
+                payload = _mcp_error_payload(result) or {}
+                safe_code = payload.get("code") or payload.get("error_code")
+                if safe_code not in {"gis_module_view_required", "gis_module_authorization_unavailable"}:
+                    safe_code = "mcp_tool_error"
+                logger.warning(json.dumps({"event": "mcp_tool_failed", "tenant_id": tenant_id,
+                                          "source_id": str(connection.get("source_id") or ""),
+                                          "tool": tool, "error_type": "McpToolReturnedError",
+                                          "error_code": safe_code}))
+                return {"success": False, "error": safe_code, "text": ""}
+            if not isinstance(value, dict):
+                return {"success": False, "error": "mcp_response_invalid", "text": ""}
+            return {"success": True, "result": value}
+        except Exception as error:
+            error_code = mcp_test_error_code(error)
+            if attempt + 1 < attempts and error_code in retryable_errors:
+                logger.warning(json.dumps({"event": "mcp_read_retry", "tenant_id": tenant_id,
+                                          "source_id": str(connection.get("source_id") or ""),
+                                          "tool": tool, "attempt": attempt + 2,
+                                          "error_code": error_code}))
+                _wait_before_read_retry(attempt)
+                continue
+            logger.warning(json.dumps({"event": "mcp_tool_failed", "tenant_id": tenant_id,
+                                      "source_id": str(connection.get("source_id") or ""),
+                                      "tool": tool, "error_type": type(error).__name__,
+                                      "error_code": error_code}))
+            return {"success": False, "error": error_code, "text": ""}
+    return {"success": False, "error": "mcp_operation_failed", "text": ""}

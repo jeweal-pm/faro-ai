@@ -1,0 +1,7 @@
+# GIS MCP short-prompt audit
+
+- Audited the current `jw-gis-backend` `mcp-server` branch read-only tool inventory and relevant API route families for 2–5 word retrieval prompts.
+- Recorded schemas, tenant and permission boundaries, missing read MCP capabilities, PO outstanding ambiguity, and safe live-test options in [`chat_log/team_agent_qa/2026-11-18-1626-gis-mcp-short-prompt-audit.md`](../../../chat_log/team_agent_qa/2026-11-18-1626-gis-mcp-short-prompt-audit.md).
+- No backend code or GIS data was changed; no live MCP calls were made.
+- Follow-up availability-only MCP smoke attempt is recorded in [`chat_log/team_agent_qa/2026-11-18-1719-gis-mcp-short-prompt-smoke-test.md`](../../../chat_log/team_agent_qa/2026-11-18-1719-gis-mcp-short-prompt-smoke-test.md): production `initialize` and `tools/list` returned HTTP 401, local MCP and FaroAI health were unreachable, and no signed tenant context was available. No tenant query or write was attempted.
+- Checked active JOKEAI, KT, and demo3 GIS connection metadata read-only. All point to the same ngrok host; each has 33 discovered tools and neither discovery nor allow-list contains `get_sales_report`. Parent's endpoint probe returned ngrok offline (`ERR_NGROK_3200`, HTTP 404), so live `tools/list` schema could not be verified. Details: [`chat_log/team_agent_qa/2026-11-18-1748-gis-sales-report-tool-availability.md`](../../../chat_log/team_agent_qa/2026-11-18-1748-gis-sales-report-tool-availability.md).

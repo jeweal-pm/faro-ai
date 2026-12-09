@@ -8,7 +8,7 @@ import { Pool } from 'pg';
 import { Redis } from 'ioredis';
 import { z } from 'zod';
 import { artifactActorHash, artifactSchema, artifactValidationMessage } from './artifact-security.js';
-import { adminRoutes, tenantMcpRoutes, resolveTenantSessionRequest, jevDecisionApiKey, mcpConnectionsForTenant, modelCandidatesForTenant, reserveModelCredit, settleModelCredit, type AdminVariables } from './admin.js';
+import { adminRoutes, tenantMcpRoutes, resolveTenantSessionRequest, jevDecisionApiKey, mcpConnectionsForTenant, modelCandidatesForTenant, reserveModelCredit, settleModelCredit, productImageReindexWorkerContext, dispatchProductImageEmbedding, embedProductSearchImage, embedProductSearchText, type AdminVariables } from './admin.js';
 import { cleanupExpiredDocumentSources, createDocumentImportRoutes } from './document-import.js';
 const env = z.object({
     PORT: z.coerce.number().int().positive().default(3000),
@@ -28,7 +28,6 @@ const env = z.object({
     FAROAI_SINGLE_TENANT_ID: z.string().default(''),
     FAROAI_DEPLOYMENT_MODE: z.enum(['hosted', 'self_hosted']).default('hosted'),
     FAROAI_LOCAL_LLM_ENABLED: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
-    FAROAI_SHARED_TRAINING_ENABLED: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
     MCP_ALLOWED_HOSTS: z.string().default(''),
 }).parse(process.env);
 if (env.FAROAI_TENANT_MODE === 'single' && !z.string().uuid().safeParse(env.FAROAI_SINGLE_TENANT_ID).success) {
@@ -142,6 +141,123 @@ app.get('/health/ready', async (c) => {
         return fail(c, 503, 'not_ready', 'Service dependencies are unavailable.');
     }
 });
+async function readSignedWorkerRequest(c: Context, maxBytes: number) {
+    const declaredLength = Number(c.req.header('content-length'));
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) return { error: 'too_large' as const };
+    const reader = c.req.raw.body?.getReader();
+    if (!reader) return { error: 'invalid_request' as const };
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+        while (true) {
+            const part = await reader.read();
+            if (part.done) break;
+            total += part.value.byteLength;
+            if (total > maxBytes) { await reader.cancel(); return { error: 'too_large' as const }; }
+            chunks.push(part.value);
+        }
+    } finally { reader.releaseLock(); }
+    const raw = Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString('utf8');
+    const timestamp = c.req.header('x-faroai-timestamp') ?? '';
+    const signature = c.req.header('x-faroai-signature') ?? '';
+    if (!/^\d{10}$/.test(timestamp) || !/^[a-f0-9]{64}$/.test(signature)
+        || Math.abs(Math.floor(Date.now() / 1000) - Number(timestamp)) > 300) return { error: 'unauthorized' as const };
+    const expected = createHmac('sha256', env.FAROAI_INTERNAL_SECRET).update(`${timestamp}.${raw}`).digest();
+    const submitted = Buffer.from(signature, 'hex');
+    if (submitted.length !== expected.length || !timingSafeEqual(submitted, expected)) return { error: 'unauthorized' as const };
+    try { return { data: JSON.parse(raw) as Record<string, unknown> }; }
+    catch { return { error: 'invalid_request' as const }; }
+}
+function validProductImageBytes(mediaType: string, imageBase64: string): Buffer | null {
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(mediaType) || !/^[A-Za-z0-9+/]+={0,2}$/.test(imageBase64)) return null;
+    const bytes = Buffer.from(imageBase64, 'base64');
+    if (!bytes.length || bytes.length > 8 * 1024 * 1024 || bytes.toString('base64').replace(/=+$/, '') !== imageBase64.replace(/=+$/, '')) return null;
+    const valid = mediaType === 'image/jpeg' ? bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
+        : mediaType === 'image/png' ? bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))
+            : bytes.length >= 12 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP';
+    return valid ? bytes : null;
+}
+app.post('/internal/v1/product-image-reindex/context', async (c) => {
+    const signed = await readSignedWorkerRequest(c, 16 * 1024);
+    if ('error' in signed) return fail(c, signed.error === 'too_large' ? 413 : 401, typeof signed.error === 'string' ? signed.error : 'invalid_request', 'The internal worker request is invalid.');
+    const body = z.object({ tenant_id: z.string().uuid(), job_id: z.string().uuid() }).strict().safeParse(signed.data);
+    if (!body.success) return fail(c, 400, 'invalid_request', 'The internal worker request is invalid.');
+    try {
+        const result = await productImageReindexWorkerContext(body.data.tenant_id, body.data.job_id);
+        if (!result) return fail(c, 409, 'image_job_unavailable', 'The image reindex job is unavailable.');
+        return c.json({ success: true, data: result });
+    } catch {
+        return fail(c, 503, 'image_job_configuration_unavailable', 'The image reindex configuration is unavailable.');
+    }
+});
+app.post('/internal/v1/product-image-search/embed', async (c) => {
+    const signed = await readSignedWorkerRequest(c, 2_100_000);
+    if ('error' in signed) return fail(c, signed.error === 'too_large' ? 413 : 401, typeof signed.error === 'string' ? signed.error : 'invalid_request', 'The internal worker request is invalid.');
+    const body = z.object({ tenant_id: z.string().uuid(), embedding_model: z.string().min(1).max(100),
+        media_type: z.enum(['image/jpeg','image/png','image/webp']), image_base64: z.string().min(1).max(2_000_000) }).strict().safeParse(signed.data);
+    if (!body.success || !validProductImageBytes(body.data.media_type, body.data.image_base64))
+        return fail(c, 400, 'invalid_image', 'The reference image is invalid or too large.');
+    try {
+        const result = await embedProductSearchImage(body.data.tenant_id, body.data.embedding_model, body.data.media_type, body.data.image_base64);
+        return c.json({ success: true, data: result });
+    } catch (error) {
+        const code = error instanceof Error ? error.message : '';
+        if (code === 'image_search_index_unavailable')
+            return fail(c, 409, code, 'This tenant has no indexed products for the selected image model.');
+        if (code === 'image_search_model_changed')
+            return fail(c, 409, code, 'The configured image search model changed. Reindex this tenant before searching by image.');
+        if (code === 'image_embedding_provider_unavailable')
+            return fail(c, 503, code, 'The selected OpenRouter image embedding provider is unavailable.');
+        return fail(c, 502, 'image_embedding_failed_after_dispatch', 'The reference image could not be embedded after it was sent to the provider.');
+    }
+});
+app.post('/internal/v1/product-image-search/embed-text', async (c) => {
+    const signed = await readSignedWorkerRequest(c, 16 * 1024);
+    if ('error' in signed) return fail(c, signed.error === 'too_large' ? 413 : 401, typeof signed.error === 'string' ? signed.error : 'invalid_request', 'The internal text embedding request is invalid.');
+    const body = z.object({ tenant_id: z.string().uuid(), embedding_model: z.string().min(1).max(100),
+        query: z.string().trim().min(1).max(500) }).strict().safeParse(signed.data);
+    if (!body.success) return fail(c, 400, 'invalid_request', 'The internal text embedding request is invalid.');
+    try {
+        const result = await embedProductSearchText(body.data.tenant_id, body.data.embedding_model, body.data.query);
+        return c.json({ success: true, data: result });
+    } catch (error) {
+        const code = error instanceof Error ? error.message : '';
+        if (['image_search_index_unavailable', 'image_search_model_changed'].includes(code))
+            return fail(c, 409, code, 'This tenant has no current image index for the selected model.');
+        if (code === 'image_text_embedding_provider_unavailable')
+            return fail(c, 503, code, 'The selected OpenRouter text embedding provider is unavailable or exceeds its configured input-price cap.');
+        return fail(c, 502, 'image_text_embedding_failed_after_dispatch', 'The product search text could not be embedded after it was sent to the provider.');
+    }
+});
+app.post('/internal/v1/product-image-reindex/embed', async (c) => {
+    const signed = await readSignedWorkerRequest(c, 11 * 1024 * 1024);
+    if ('error' in signed) return fail(c, signed.error === 'too_large' ? 413 : 401, typeof signed.error === 'string' ? signed.error : 'invalid_request', 'The internal worker request is invalid.');
+    const body = z.object({ tenant_id: z.string().uuid(), job_id: z.string().uuid(), item_id: z.string().uuid(),
+        media_type: z.enum(['image/jpeg','image/png','image/webp']), image_base64: z.string().min(1).max(11_200_000),
+        correlation_id: z.string().regex(/^[A-Za-z0-9._-]{8,80}$/) }).strict().safeParse(signed.data);
+    if (!body.success || !validProductImageBytes(body.data.media_type, body.data.image_base64))
+        return fail(c, 400, 'invalid_image', 'The catalog image is invalid or too large.');
+    try {
+        const result = await dispatchProductImageEmbedding(body.data.tenant_id, body.data.job_id, body.data.item_id,
+            body.data.media_type, body.data.image_base64, body.data.correlation_id);
+        return c.json({ success: true, data: result });
+    } catch (error) {
+        const code = error instanceof Error ? error.message : '';
+        if (['image_job_unavailable','image_item_already_dispatched','image_credit_reservation_missing'].includes(code))
+            return fail(c, 409, code, 'The image reindex item is no longer eligible for processing.');
+        if (code === 'image_embedding_provider_unavailable' || code === 'image_tag_provider_unavailable')
+            return fail(c, 503, code, 'The selected OpenRouter image model is not available within the current provider settings.');
+        if (code === 'image_tag_generation_failed_after_dispatch')
+            return fail(c, 502, 'image_tag_generation_failed', 'Visual tags could not be generated after the image was sent to OpenRouter.');
+        if (code === 'image_tag_response_invalid')
+            return fail(c, 502, 'image_tag_response_invalid', 'OpenRouter returned visual tags in an unsupported format.');
+        if (code === 'image_embedding_failed_after_dispatch')
+            return fail(c, 502, 'image_embedding_failed', 'The image embedding request failed after the image was sent to OpenRouter.');
+        if (code === 'image_embedding_response_invalid')
+            return fail(c, 502, 'image_embedding_response_invalid', 'OpenRouter returned an unsupported image embedding response.');
+        return fail(c, 502, 'image_pipeline_failed', 'Image tagging or embedding could not be completed after dispatch.');
+    }
+});
 api.post('/oauth/token', async (c) => {
     c.header('Cache-Control', 'no-store');
     c.header('Pragma', 'no-cache');
@@ -229,9 +345,9 @@ const authenticate: MiddlewareHandler<{ Variables: Variables }> = async (c, next
             ai_chat: c.req.header('x-faroai-ai-chat-consent') === 'true',
             ai_improve: c.req.header('x-faroai-ai-improve-consent') === 'true',
             ai_training_local: c.req.header('x-faroai-ai-training-local-consent') === 'true',
-            ai_training_shared: env.FAROAI_DEPLOYMENT_MODE !== 'self_hosted' && env.FAROAI_SHARED_TRAINING_ENABLED && c.req.header('x-faroai-ai-training-shared-consent') === 'true',
+            ai_training_shared: false,
         };
-        c.set('auth', { tenant: { id: tenantId, consent_version: session.consent_version ?? 0 }, scopes: isDocumentPath ? ['document:import'] : path === '/skills/analyze' ? ['gis:procurement:read'] : ['chat:write'], apiKeyId: browserKey.rows[0].id, actorId: `session:${session.email}`,
+        c.set('auth', { tenant: { id: tenantId, consent_version: session.consent_version ?? 0 }, scopes: isDocumentPath ? ['document:import'] : path === '/skills/analyze' ? ['gis:procurement:read'] : ['chat:write', 'gis:procurement:read', 'gis:customers:read', 'gis:sales_reports:read'], apiKeyId: browserKey.rows[0].id, actorId: `session:${session.email}`,
             consent: csrfConsent, exportRequested: c.req.header('x-faroai-export-requested') === 'true' });
         await next();
         return;
@@ -252,7 +368,7 @@ const authenticate: MiddlewareHandler<{ Variables: Variables }> = async (c, next
         ai_chat: c.req.header('x-faroai-ai-chat-consent') === 'true',
         ai_improve: c.req.header('x-faroai-ai-improve-consent') === 'true',
         ai_training_local: c.req.header('x-faroai-ai-training-local-consent') === 'true',
-        ai_training_shared: env.FAROAI_DEPLOYMENT_MODE !== 'self_hosted' && env.FAROAI_SHARED_TRAINING_ENABLED && c.req.header('x-faroai-ai-training-shared-consent') === 'true',
+        ai_training_shared: false,
     };
     const gisDocumentActor = c.req.header('x-faroai-document-actor') ?? '';
     const documentPath = c.req.path.includes('/document-imports');
@@ -314,7 +430,7 @@ async function callPython(path: string, payload: Record<string, unknown>, correl
     const data = await response.json().catch(() => null);
     if (!response.ok || typeof data !== 'object' || data === null) {
         const detail = typeof data?.detail === 'string' ? data.detail : '';
-        if (['paid_image_model_not_configured', 'image_request_over_model_limit', 'image_search_model_failed', 'image_type_mismatch', 'invalid_image', 'image_too_large', 'jev_image_model_decision_unavailable'].includes(detail))
+        if (['paid_image_model_not_configured', 'image_request_over_model_limit', 'image_search_model_failed', 'image_embedding_failed_after_dispatch', 'image_search_embedding_invalid', 'image_search_unavailable', 'image_search_model_changed', 'image_search_index_unavailable', 'image_embedding_provider_unavailable', 'image_type_mismatch', 'invalid_image', 'image_too_large', 'jev_image_model_decision_unavailable', 'gis_module_view_required', 'gis_module_authorization_unavailable'].includes(detail))
             throw new Error(`ai_service:${detail}`);
         throw new Error('ai_service_failed');
     }
@@ -331,9 +447,11 @@ api.route('/', createDocumentImportRoutes(pool, {
     const headers = new Headers({ 'content-type': 'application/json' });
     const authorization = request.headers.get('authorization');
     const documentActor = request.headers.get('x-faroai-document-actor');
+    const gisActorContext = request.headers.get('x-faroai-gis-actor-context');
     if (authorization) headers.set('authorization', authorization);
     headers.set('x-correlation-id', correlationId);
     if (documentActor) headers.set('x-faroai-document-actor', documentActor);
+    if (gisActorContext) headers.set('x-faroai-gis-actor-context', gisActorContext);
     const proofPayload = `${tenantId}\n${correlationId ?? ''}\n${payload.message}\n${payload.document_context}`;
     headers.set('x-faroai-document-procurement-proof', createHmac('sha256', env.API_KEY_PEPPER).update(proofPayload).digest('hex'));
     return app.fetch(new Request(`http://faroai-internal/admin/v1/tenants/${tenantId}/procurement/assistant`, {
@@ -343,9 +461,11 @@ api.route('/', createDocumentImportRoutes(pool, {
     const headers = new Headers({ 'content-type': 'application/json' });
     const authorization = request.headers.get('authorization');
     const documentActor = request.headers.get('x-faroai-document-actor');
+    const gisActorContext = request.headers.get('x-faroai-gis-actor-context');
     if (authorization) headers.set('authorization', authorization);
     headers.set('x-correlation-id', correlationId);
     if (documentActor) headers.set('x-faroai-document-actor', documentActor);
+    if (gisActorContext) headers.set('x-faroai-gis-actor-context', gisActorContext);
     return app.fetch(new Request(`http://faroai-internal/admin/v1/tenants/${tenantId}/procurement/confirm`, {
         method: 'POST', headers, body: JSON.stringify({ draft_id: draftId }),
     }));
@@ -498,7 +618,7 @@ api.post('/chat', enforceScope('chat:write'), async (c) => {
         modelCandidates = await modelCandidatesForTenant(auth.tenant.id);
         mcpConnections = await mcpConnectionsForTenant(auth.tenant.id);
         decisionApiKey = await jevDecisionApiKey();
-        if (modelCandidates.length > 0 || decisionApiKey) {
+        if (modelCandidates.length > 0 || decisionApiKey || parsed.data.image_base64) {
             reservationId = await reserveModelCredit(auth.tenant.id, c.get('correlationId'));
             if (!reservationId) {
                 modelCandidates = [];
@@ -510,25 +630,37 @@ api.post('/chat', enforceScope('chat:write'), async (c) => {
         return fail(c, 503, 'tenant_configuration_unavailable', 'The model or MCP configuration is temporarily unavailable.');
     }
     try {
+        const isBareSalesOverview = /^(?:sales?|sales\s+reports?|ยอดขาย|รายงานยอดขาย)(?:\s+(?:this month|current month|last month|previous month|today|this week|last week|previous week|this year|current year|last year|previous year|year to date|ytd|q[1-4](?:\s+20\d{2})?|20\d{2}-\d{2}-\d{2}|january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sep|october|oct|november|nov|december|dec|เดือนนี้|เดือนปัจจุบัน|เดือนก่อน|เดือนที่แล้ว|วันนี้|สัปดาห์นี้|อาทิตย์นี้|สัปดาห์ก่อน|อาทิตย์ก่อน|ปีนี้|ปีก่อน|ปีที่แล้ว))*[?.!,;]*$/i.test(parsed.data.message.trim());
         const result = await callPython('/internal/v1/chat', {
             tenant_id: auth.tenant.id,
             consent: auth.consent,
+            scopes: auth.scopes,
             decision_api_key: decisionApiKey,
             provider_candidates: modelCandidates,
-            mcp_connections: mcpConnections,
+            // Opaque GIS-signed assertion; FaroAI relays it without interpreting it.
+            mcp_connections: mcpConnections.map((connection) => connection.integration_key === 'gis'
+                ? { ...connection, actor_context: c.req.header('x-faroai-gis-actor-context') ?? '' }
+                : connection),
             message: parsed.data.message,
             image_base64: parsed.data.image_base64,
             image_media_type: parsed.data.image_media_type,
+            image_query_credit_reserved: Boolean(parsed.data.image_base64 && reservationId),
+            image_text_search_credit_reserved: Boolean(reservationId),
             history: parsed.data.history,
             state: parsed.data.state,
-        }, c.get('correlationId'), parsed.data.image_base64 ? 65_000 : 35_000);
+        }, c.get('correlationId'), parsed.data.image_base64 || isBareSalesOverview ? 65_000 : 35_000);
         if (reservationId)
             await settleModelCredit(reservationId, result.ai === true || result.decision_used === true);
         return c.json({ ...result, success: true, correlation_id: c.get('correlationId') });
     }
     catch (error) {
         if (reservationId)
-            await settleModelCredit(reservationId, false).catch(() => undefined);
+            await settleModelCredit(reservationId, error instanceof Error
+                && ['ai_service:image_embedding_failed_after_dispatch', 'ai_service:image_search_embedding_invalid'].includes(error.message)).catch(() => undefined);
+        if (error instanceof Error && error.message === 'ai_service:gis_module_view_required')
+            return fail(c, 403, 'gis_module_view_required', 'Your GIS role does not have View permission for this module.');
+        if (error instanceof Error && error.message === 'ai_service:gis_module_authorization_unavailable')
+            return fail(c, 503, 'gis_module_authorization_unavailable', 'GIS could not verify your module permission. Please retry or contact the GIS administrator.');
         if (error instanceof Error && error.message === 'ai_service:paid_image_model_not_configured')
             return fail(c, 409, 'image_model_unavailable', 'Configure a paid image-capable model with a verified per-image price and allow at least one image per request.');
         if (error instanceof Error && error.message === 'ai_service:image_request_over_model_limit')
@@ -537,6 +669,8 @@ api.post('/chat', enforceScope('chat:write'), async (c) => {
             return fail(c, 502, 'image_search_failed', 'The configured model could not analyze this image. Try another image or model.');
         if (error instanceof Error && error.message === 'ai_service:jev_image_model_decision_unavailable')
             return fail(c, 503, 'image_model_decision_unavailable', 'Jev could not select an eligible image model right now. Please try again.');
+        if (error instanceof Error && ['ai_service:image_embedding_failed_after_dispatch', 'ai_service:image_search_embedding_invalid'].includes(error.message))
+            return fail(c, 502, 'image_search_failed', 'The reference image was sent to OpenRouter but could not be used to search indexed products. The request credit was consumed.');
         if (error instanceof Error && ['ai_service:image_type_mismatch', 'ai_service:invalid_image', 'ai_service:image_too_large'].includes(error.message))
             return fail(c, 400, 'invalid_image', 'Use a valid JPEG, PNG, or WebP image smaller than 1.5 MB.');
         return fail(c, 502, 'ai_service_failed', 'The assistant is temporarily unavailable.');

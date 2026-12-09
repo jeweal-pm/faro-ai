@@ -1,6 +1,6 @@
 # SPEC: Tenant-scoped RAG Learning
 
-- **Status:** Implemented as a review-and-export flow
+- **Status:** Implemented as a tenant-local review-and-export flow
 - **Date:** 2026-10-16
 - **Decision:** [ADR-0023](../adr/0023-tenant-scoped-rag-learning.md)
 
@@ -8,7 +8,7 @@
 
 This flow uses approved tenant knowledge to create supervised fine-tuning drafts. It does not fine-tune model weights and does not replace RAG retrieval.
 
-1. A platform administrator records that the tenant authorizes local learning and a supporting authorization reference. Authorization is off by default.
+1. A platform administrator records that the tenant authorizes local learning and a supporting authorization reference. Authorization is off by default. No cross-tenant/shared authorization exists.
 2. The deployment enables local model connections. The tenant must have an enabled Ollama or LM Studio model configured and assigned.
 3. In Learning, the operator selects up to 10 approved knowledge documents and requests up to 5 draft pairs per document.
 4. FaroAI reads sanitized content from the tenant's authoritative PostgreSQL knowledge records and sends it only to that tenant's configured local model. OpenRouter/Jev fallback is not allowed.
@@ -19,7 +19,7 @@ This flow uses approved tenant knowledge to create supervised fine-tuning drafts
 ## Authorization and consent
 
 - The tenant_learning_settings local_training_authorized setting authorizes tenant-owned RAG source data and consented interactions for that tenant's local-learning path. It defaults false and requires an authorization reference.
-- The shared-training authorization remains independent and cannot be implied by local authorization.
+- Cross-tenant/shared training is prohibited by [ADR-0066](../adr/0066-tenant-isolated-learning-only.md). No consent, tenant authorization, or deployment switch can make tenant data eligible for shared export.
 - Interaction-derived candidates require customer opt-in from the tenant's authenticated customer-site backend through the existing local-training consent header. The customer-facing checkbox is unchecked initially.
 - In Backoffice, the local-training review checkbox is preselected when a candidate carries valid customer local-training consent or was generated from authorized RAG source content. A reviewer can clear it before approval.
 - RAG-derived drafts do not require customer interaction consent because they originate from tenant-owned approved knowledge. They require the tenant-local authorization both when drafts are generated and when they are approved/exported.
@@ -33,12 +33,12 @@ This flow uses approved tenant knowledge to create supervised fine-tuning drafts
 - The configured provider must be Ollama or LM Studio, enabled for deployment use, and assigned to that tenant. The gateway validates the saved endpoint against its local-model host policy before forwarding the request.
 - The AI service scrubs credentials and personal data from source text and generated pairs, treats source text as untrusted, and asks the model for answers grounded only in that text.
 - PostgreSQL is authoritative for source content, drafts, consent and manifests. Qdrant is not used as a training-dataset store.
-- RAG-derived examples are marked separately from interaction-derived examples, have no shared-training consent, and are excluded from shared export.
+- RAG-derived examples are marked separately from interaction-derived examples and remain confined to their owning tenant.
 - Similar drafts from the same tenant/source/version are deduplicated by a content hash.
 
 ## API contract
 
-- PUT /admin/v1/tenants/:tenantId/learning/settings records local tenant authorization independently from shared-training authorization.
+- PUT /admin/v1/tenants/:tenantId/learning/settings records local tenant authorization only. It must not enable shared-training authorization.
 - POST /admin/v1/tenants/:tenantId/learning/rag/generate accepts document_ids (1–10) and questions_per_document (1–5). It requires tenant authorization, local-model deployment enablement, and a tenant-assigned local model.
 - GET /admin/v1/tenants/:tenantId/learning/candidates exposes candidate origin, source references and consent basis for review.
 - POST /admin/v1/tenants/:tenantId/learning/candidates/:candidateId/review continues to require an explicit preferred answer and local-training selection.
@@ -48,7 +48,7 @@ This flow uses approved tenant knowledge to create supervised fine-tuning drafts
 
 ## UI behavior
 
-- Keep tenant-local and shared authorization controls separate, each with its own reference.
+- Show tenant-local authorization only; do not offer a shared-learning authorization control.
 - Show approved RAG documents for the selected tenant and allow selection up to the API limit.
 - Clearly identify generated items as drafts from a tenant RAG source, including the source title and version.
 - When the customer-facing site supplied local-training consent, preselect the corresponding Backoffice review choice. Never preselect the customer's consent checkbox itself.
@@ -56,7 +56,7 @@ This flow uses approved tenant knowledge to create supervised fine-tuning drafts
 
 ## Acceptance criteria
 
-- Hosted multi-tenant mode can generate and export tenant-local examples without enabling shared training.
+- Hosted multi-tenant mode can generate and export tenant-local examples, while cross-tenant learning remains unavailable.
 - No source document or candidate can cross tenant scope.
 - No draft is generated unless tenant authorization and an approved tenant document are present.
 - No RAG draft enters an export without human approval, a reviewed preferred answer, and an explicit local-training selection.

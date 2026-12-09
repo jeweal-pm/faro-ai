@@ -110,7 +110,7 @@ Worker starts sequentially with proposed hard caps of 0.20 CPU, 512 MiB RAM, bou
 
 - Type-specific extraction/review schemas for document families beyond the narrow PO creation path in ADR-0058; representative redacted/authorized sample documents are still required before enabling those schemas.
 - GIS master reconciliation, preview, and write for document types other than the PO flow in ADR-0058.
-- Office formats, multi-file packets, batch admin screens, model classification/extraction for other document types, Qdrant learning, and central-shared learning.
+- Office formats, multi-file packets, batch admin screens, model classification/extraction for other document types, and Qdrant learning. Cross-tenant/shared learning from tenant documents is prohibited by ADR-0066.
 
 ## Natural-language PO-from-document extension (ADR-0058)
 

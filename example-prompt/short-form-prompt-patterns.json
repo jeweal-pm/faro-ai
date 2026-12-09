@@ -1,0 +1,1502 @@
+[
+  {
+    "route": "po_read",
+    "prompt": "po list",
+    "meaning": "recent purchase orders"
+  },
+  {
+    "route": "po_read",
+    "prompt": "po status",
+    "meaning": "purchase order status"
+  },
+  {
+    "route": "po_read",
+    "prompt": "po details",
+    "meaning": "purchase order details"
+  },
+  {
+    "route": "po_read",
+    "prompt": "po totals",
+    "meaning": "purchase order totals"
+  },
+  {
+    "route": "po_read",
+    "prompt": "po lines",
+    "meaning": "purchase order line items"
+  },
+  {
+    "route": "po_read",
+    "prompt": "po summary",
+    "meaning": "purchase order summary"
+  },
+  {
+    "route": "po_read",
+    "prompt": "po numbers",
+    "meaning": "purchase order numbers"
+  },
+  {
+    "route": "po_read",
+    "prompt": "show po",
+    "meaning": "recent purchase orders"
+  },
+  {
+    "route": "po_read",
+    "prompt": "list po",
+    "meaning": "recent purchase orders"
+  },
+  {
+    "route": "po_read",
+    "prompt": "show recent po",
+    "meaning": "purchase orders"
+  },
+  {
+    "route": "po_read",
+    "prompt": "recent po",
+    "meaning": "recent purchase orders"
+  },
+  {
+    "route": "po_read",
+    "prompt": "latest po",
+    "meaning": "latest purchase orders"
+  },
+  {
+    "route": "po_read",
+    "prompt": "pending po",
+    "meaning": "pending approval purchase orders"
+  },
+  {
+    "route": "po_read",
+    "prompt": "po pending",
+    "meaning": "pending approval purchase orders"
+  },
+  {
+    "route": "po_read",
+    "prompt": "awaiting po",
+    "meaning": "pending approval purchase orders"
+  },
+  {
+    "route": "po_read",
+    "prompt": "unapproved po",
+    "meaning": "pending approval purchase orders"
+  },
+  {
+    "route": "po_read",
+    "prompt": "approved po",
+    "meaning": "approved purchase orders"
+  },
+  {
+    "route": "po_read",
+    "prompt": "po approved",
+    "meaning": "approved purchase orders"
+  },
+  {
+    "route": "po_read",
+    "prompt": "completed po",
+    "meaning": "completed purchase orders"
+  },
+  {
+    "route": "po_outstanding",
+    "prompt": "po out stand",
+    "meaning": "approved purchase orders with remaining receipt quantity"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Ham po",
+    "meaning": "all POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Ham pending po",
+    "meaning": "pending POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "pending Ham po",
+    "meaning": "pending POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Ham approved po",
+    "meaning": "approved POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "approved Ham po",
+    "meaning": "approved POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Ham completed po",
+    "meaning": "completed POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Born po",
+    "meaning": "all POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Born pending po",
+    "meaning": "pending POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "pending Born po",
+    "meaning": "pending POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Born approved po",
+    "meaning": "approved POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "approved Born po",
+    "meaning": "approved POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Born completed po",
+    "meaning": "completed POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Aurora Gemstone po",
+    "meaning": "all POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Aurora Gemstone pending po",
+    "meaning": "pending POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "pending Aurora Gemstone po",
+    "meaning": "pending POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Aurora Gemstone approved po",
+    "meaning": "approved POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "approved Aurora Gemstone po",
+    "meaning": "approved POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Aurora Gemstone completed po",
+    "meaning": "completed POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Heritage Gold Components po",
+    "meaning": "all POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Heritage Gold Components pending po",
+    "meaning": "pending POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "pending Heritage Gold Components po",
+    "meaning": "pending POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Heritage Gold Components approved po",
+    "meaning": "approved POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "approved Heritage Gold Components po",
+    "meaning": "approved POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Heritage Gold Components completed po",
+    "meaning": "completed POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Lanna Craft po",
+    "meaning": "all POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Lanna Craft pending po",
+    "meaning": "pending POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "pending Lanna Craft po",
+    "meaning": "pending POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Lanna Craft approved po",
+    "meaning": "approved POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "approved Lanna Craft po",
+    "meaning": "approved POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Lanna Craft completed po",
+    "meaning": "completed POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Siam Precious po",
+    "meaning": "all POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Siam Precious pending po",
+    "meaning": "pending POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "pending Siam Precious po",
+    "meaning": "pending POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Siam Precious approved po",
+    "meaning": "approved POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "approved Siam Precious po",
+    "meaning": "approved POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Siam Precious completed po",
+    "meaning": "completed POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Andaman Pearl po",
+    "meaning": "all POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Andaman Pearl pending po",
+    "meaning": "pending POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "pending Andaman Pearl po",
+    "meaning": "pending POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Andaman Pearl approved po",
+    "meaning": "approved POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "approved Andaman Pearl po",
+    "meaning": "approved POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Andaman Pearl completed po",
+    "meaning": "completed POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Bangkok Gem po",
+    "meaning": "all POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Bangkok Gem pending po",
+    "meaning": "pending POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "pending Bangkok Gem po",
+    "meaning": "pending POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Bangkok Gem approved po",
+    "meaning": "approved POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "approved Bangkok Gem po",
+    "meaning": "approved POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Bangkok Gem completed po",
+    "meaning": "completed POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Modern Heirloom po",
+    "meaning": "all POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Modern Heirloom pending po",
+    "meaning": "pending POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "pending Modern Heirloom po",
+    "meaning": "pending POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Modern Heirloom approved po",
+    "meaning": "approved POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "approved Modern Heirloom po",
+    "meaning": "approved POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "Modern Heirloom completed po",
+    "meaning": "completed POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "KT po",
+    "meaning": "all POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "KT pending po",
+    "meaning": "pending POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "pending KT po",
+    "meaning": "pending POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "KT approved po",
+    "meaning": "approved POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "approved KT po",
+    "meaning": "approved POs for supplier"
+  },
+  {
+    "route": "po_read",
+    "prompt": "KT completed po",
+    "meaning": "completed POs for supplier"
+  },
+  {
+    "route": "product_price",
+    "prompt": "Bouquet White Gold price",
+    "meaning": "verified catalog price for Bouquet White Gold"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price of Bouquet White Gold",
+    "meaning": "verified catalog price for Bouquet White Gold"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price for Bouquet White Gold",
+    "meaning": "verified catalog price for Bouquet White Gold"
+  },
+  {
+    "route": "product_price",
+    "prompt": "item Bouquet White Gold price",
+    "meaning": "verified catalog price for Bouquet White Gold"
+  },
+  {
+    "route": "product_price",
+    "prompt": "Aurora Halo Ring price",
+    "meaning": "verified catalog price for Aurora Halo Ring"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price of Aurora Halo Ring",
+    "meaning": "verified catalog price for Aurora Halo Ring"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price for Aurora Halo Ring",
+    "meaning": "verified catalog price for Aurora Halo Ring"
+  },
+  {
+    "route": "product_price",
+    "prompt": "item Aurora Halo Ring price",
+    "meaning": "verified catalog price for Aurora Halo Ring"
+  },
+  {
+    "route": "product_price",
+    "prompt": "Heritage Pearl Necklace price",
+    "meaning": "verified catalog price for Heritage Pearl Necklace"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price of Heritage Pearl Necklace",
+    "meaning": "verified catalog price for Heritage Pearl Necklace"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price for Heritage Pearl Necklace",
+    "meaning": "verified catalog price for Heritage Pearl Necklace"
+  },
+  {
+    "route": "product_price",
+    "prompt": "item Heritage Pearl Necklace price",
+    "meaning": "verified catalog price for Heritage Pearl Necklace"
+  },
+  {
+    "route": "product_price",
+    "prompt": "Ocean Light Chain price",
+    "meaning": "verified catalog price for Ocean Light Chain"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price of Ocean Light Chain",
+    "meaning": "verified catalog price for Ocean Light Chain"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price for Ocean Light Chain",
+    "meaning": "verified catalog price for Ocean Light Chain"
+  },
+  {
+    "route": "product_price",
+    "prompt": "item Ocean Light Chain price",
+    "meaning": "verified catalog price for Ocean Light Chain"
+  },
+  {
+    "route": "product_price",
+    "prompt": "Verdant Ruby Bracelet price",
+    "meaning": "verified catalog price for Verdant Ruby Bracelet"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price of Verdant Ruby Bracelet",
+    "meaning": "verified catalog price for Verdant Ruby Bracelet"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price for Verdant Ruby Bracelet",
+    "meaning": "verified catalog price for Verdant Ruby Bracelet"
+  },
+  {
+    "route": "product_price",
+    "prompt": "item Verdant Ruby Bracelet price",
+    "meaning": "verified catalog price for Verdant Ruby Bracelet"
+  },
+  {
+    "route": "product_price",
+    "prompt": "Starlit Topaz Bangle price",
+    "meaning": "verified catalog price for Starlit Topaz Bangle"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price of Starlit Topaz Bangle",
+    "meaning": "verified catalog price for Starlit Topaz Bangle"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price for Starlit Topaz Bangle",
+    "meaning": "verified catalog price for Starlit Topaz Bangle"
+  },
+  {
+    "route": "product_price",
+    "prompt": "item Starlit Topaz Bangle price",
+    "meaning": "verified catalog price for Starlit Topaz Bangle"
+  },
+  {
+    "route": "product_price",
+    "prompt": "Diamond Drop Earrings price",
+    "meaning": "verified catalog price for Diamond Drop Earrings"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price of Diamond Drop Earrings",
+    "meaning": "verified catalog price for Diamond Drop Earrings"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price for Diamond Drop Earrings",
+    "meaning": "verified catalog price for Diamond Drop Earrings"
+  },
+  {
+    "route": "product_price",
+    "prompt": "item Diamond Drop Earrings price",
+    "meaning": "verified catalog price for Diamond Drop Earrings"
+  },
+  {
+    "route": "product_price",
+    "prompt": "Emerald Pendant price",
+    "meaning": "verified catalog price for Emerald Pendant"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price of Emerald Pendant",
+    "meaning": "verified catalog price for Emerald Pendant"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price for Emerald Pendant",
+    "meaning": "verified catalog price for Emerald Pendant"
+  },
+  {
+    "route": "product_price",
+    "prompt": "item Emerald Pendant price",
+    "meaning": "verified catalog price for Emerald Pendant"
+  },
+  {
+    "route": "product_price",
+    "prompt": "Classic Gold Ring price",
+    "meaning": "verified catalog price for Classic Gold Ring"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price of Classic Gold Ring",
+    "meaning": "verified catalog price for Classic Gold Ring"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price for Classic Gold Ring",
+    "meaning": "verified catalog price for Classic Gold Ring"
+  },
+  {
+    "route": "product_price",
+    "prompt": "item Classic Gold Ring price",
+    "meaning": "verified catalog price for Classic Gold Ring"
+  },
+  {
+    "route": "product_price",
+    "prompt": "Pearl Stud Earrings price",
+    "meaning": "verified catalog price for Pearl Stud Earrings"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price of Pearl Stud Earrings",
+    "meaning": "verified catalog price for Pearl Stud Earrings"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price for Pearl Stud Earrings",
+    "meaning": "verified catalog price for Pearl Stud Earrings"
+  },
+  {
+    "route": "product_price",
+    "prompt": "item Pearl Stud Earrings price",
+    "meaning": "verified catalog price for Pearl Stud Earrings"
+  },
+  {
+    "route": "product_price",
+    "prompt": "Cleo Charm Ring price",
+    "meaning": "verified catalog price for Cleo Charm Ring"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price of Cleo Charm Ring",
+    "meaning": "verified catalog price for Cleo Charm Ring"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price for Cleo Charm Ring",
+    "meaning": "verified catalog price for Cleo Charm Ring"
+  },
+  {
+    "route": "product_price",
+    "prompt": "item Cleo Charm Ring price",
+    "meaning": "verified catalog price for Cleo Charm Ring"
+  },
+  {
+    "route": "product_price",
+    "prompt": "White Gold Bracelet price",
+    "meaning": "verified catalog price for White Gold Bracelet"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price of White Gold Bracelet",
+    "meaning": "verified catalog price for White Gold Bracelet"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price for White Gold Bracelet",
+    "meaning": "verified catalog price for White Gold Bracelet"
+  },
+  {
+    "route": "product_price",
+    "prompt": "item White Gold Bracelet price",
+    "meaning": "verified catalog price for White Gold Bracelet"
+  },
+  {
+    "route": "product_price",
+    "prompt": "Sapphire Necklace price",
+    "meaning": "verified catalog price for Sapphire Necklace"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price of Sapphire Necklace",
+    "meaning": "verified catalog price for Sapphire Necklace"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price for Sapphire Necklace",
+    "meaning": "verified catalog price for Sapphire Necklace"
+  },
+  {
+    "route": "product_price",
+    "prompt": "item Sapphire Necklace price",
+    "meaning": "verified catalog price for Sapphire Necklace"
+  },
+  {
+    "route": "product_price",
+    "prompt": "Rose Gold Pendant price",
+    "meaning": "verified catalog price for Rose Gold Pendant"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price of Rose Gold Pendant",
+    "meaning": "verified catalog price for Rose Gold Pendant"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price for Rose Gold Pendant",
+    "meaning": "verified catalog price for Rose Gold Pendant"
+  },
+  {
+    "route": "product_price",
+    "prompt": "item Rose Gold Pendant price",
+    "meaning": "verified catalog price for Rose Gold Pendant"
+  },
+  {
+    "route": "product_price",
+    "prompt": "Minimalist Diamond Ring price",
+    "meaning": "verified catalog price for Minimalist Diamond Ring"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price of Minimalist Diamond Ring",
+    "meaning": "verified catalog price for Minimalist Diamond Ring"
+  },
+  {
+    "route": "product_price",
+    "prompt": "price for Minimalist Diamond Ring",
+    "meaning": "verified catalog price for Minimalist Diamond Ring"
+  },
+  {
+    "route": "product_price",
+    "prompt": "item Minimalist Diamond Ring price",
+    "meaning": "verified catalog price for Minimalist Diamond Ring"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "Jane Doe birthday",
+    "meaning": "birthday record for Jane Doe"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday Jane Doe",
+    "meaning": "birthday record for Jane Doe"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "Alex Morgan birthday",
+    "meaning": "birthday record for Alex Morgan"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday Alex Morgan",
+    "meaning": "birthday record for Alex Morgan"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "Born birthday",
+    "meaning": "birthday record for Born"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday Born",
+    "meaning": "birthday record for Born"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "Mei Lin birthday",
+    "meaning": "birthday record for Mei Lin"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday Mei Lin",
+    "meaning": "birthday record for Mei Lin"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "Asha Patel birthday",
+    "meaning": "birthday record for Asha Patel"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday Asha Patel",
+    "meaning": "birthday record for Asha Patel"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "Somchai Kiet birthday",
+    "meaning": "birthday record for Somchai Kiet"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday Somchai Kiet",
+    "meaning": "birthday record for Somchai Kiet"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "Nina Shah birthday",
+    "meaning": "birthday record for Nina Shah"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday Nina Shah",
+    "meaning": "birthday record for Nina Shah"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "Anya Chen birthday",
+    "meaning": "birthday record for Anya Chen"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday Anya Chen",
+    "meaning": "birthday record for Anya Chen"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "Liam Wong birthday",
+    "meaning": "birthday record for Liam Wong"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday Liam Wong",
+    "meaning": "birthday record for Liam Wong"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "Maya Singh birthday",
+    "meaning": "birthday record for Maya Singh"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday Maya Singh",
+    "meaning": "birthday record for Maya Singh"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "Arun Das birthday",
+    "meaning": "birthday record for Arun Das"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday Arun Das",
+    "meaning": "birthday record for Arun Das"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "Mira Tan birthday",
+    "meaning": "birthday record for Mira Tan"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday Mira Tan",
+    "meaning": "birthday record for Mira Tan"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "Kai Zhang birthday",
+    "meaning": "birthday record for Kai Zhang"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday Kai Zhang",
+    "meaning": "birthday record for Kai Zhang"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "Pim Suda birthday",
+    "meaning": "birthday record for Pim Suda"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday Pim Suda",
+    "meaning": "birthday record for Pim Suda"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "Noah Lee birthday",
+    "meaning": "birthday record for Noah Lee"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday Noah Lee",
+    "meaning": "birthday record for Noah Lee"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "Sara Khan birthday",
+    "meaning": "birthday record for Sara Khan"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday Sara Khan",
+    "meaning": "birthday record for Sara Khan"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "Ethan Lim birthday",
+    "meaning": "birthday record for Ethan Lim"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday Ethan Lim",
+    "meaning": "birthday record for Ethan Lim"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "Rina Bose birthday",
+    "meaning": "birthday record for Rina Bose"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday Rina Bose",
+    "meaning": "birthday record for Rina Bose"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday January",
+    "meaning": "customers with birthdays in January"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "born January",
+    "meaning": "customers born in January"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday February",
+    "meaning": "customers with birthdays in February"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "born February",
+    "meaning": "customers born in February"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday March",
+    "meaning": "customers with birthdays in March"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "born March",
+    "meaning": "customers born in March"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday April",
+    "meaning": "customers with birthdays in April"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "born April",
+    "meaning": "customers born in April"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday May",
+    "meaning": "customers with birthdays in May"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "born May",
+    "meaning": "customers born in May"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday June",
+    "meaning": "customers with birthdays in June"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "born June",
+    "meaning": "customers born in June"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday July",
+    "meaning": "customers with birthdays in July"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "born July",
+    "meaning": "customers born in July"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday August",
+    "meaning": "customers with birthdays in August"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "born August",
+    "meaning": "customers born in August"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday September",
+    "meaning": "customers with birthdays in September"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "born September",
+    "meaning": "customers born in September"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday October",
+    "meaning": "customers with birthdays in October"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "born October",
+    "meaning": "customers born in October"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday November",
+    "meaning": "customers with birthdays in November"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "born November",
+    "meaning": "customers born in November"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "birthday December",
+    "meaning": "customers with birthdays in December"
+  },
+  {
+    "route": "birthday_read",
+    "prompt": "born December",
+    "meaning": "customers born in December"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales by sku",
+    "meaning": "sales_by_sku"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sku sales",
+    "meaning": "sales_by_sku"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales sku",
+    "meaning": "sales_by_sku"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sku report",
+    "meaning": "sales_by_sku"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales report sku",
+    "meaning": "sales_by_sku"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "report sku sales",
+    "meaning": "sales_by_sku"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sku sales report",
+    "meaning": "sales_by_sku"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales sku today",
+    "meaning": "sales_by_sku"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "gis sku sales",
+    "meaning": "sales_by_sku"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "show sku sales",
+    "meaning": "sales_by_sku"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales by metal",
+    "meaning": "sales_by_metal"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "metal sales",
+    "meaning": "sales_by_metal"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales metal",
+    "meaning": "sales_by_metal"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "metal report",
+    "meaning": "sales_by_metal"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales report metal",
+    "meaning": "sales_by_metal"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "report metal sales",
+    "meaning": "sales_by_metal"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "metal sales report",
+    "meaning": "sales_by_metal"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales metal today",
+    "meaning": "sales_by_metal"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "gis metal sales",
+    "meaning": "sales_by_metal"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "show metal sales",
+    "meaning": "sales_by_metal"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales by metal and stone",
+    "meaning": "sales_by_metal_and_stone"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "metal and stone sales",
+    "meaning": "sales_by_metal_and_stone"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales metal and stone",
+    "meaning": "sales_by_metal_and_stone"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "metal and stone report",
+    "meaning": "sales_by_metal_and_stone"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales report metal and stone",
+    "meaning": "sales_by_metal_and_stone"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "report metal and stone sales",
+    "meaning": "sales_by_metal_and_stone"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "metal and stone sales report",
+    "meaning": "sales_by_metal_and_stone"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales metal and stone today",
+    "meaning": "sales_by_metal_and_stone"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "gis metal and stone sales",
+    "meaning": "sales_by_metal_and_stone"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "show metal and stone sales",
+    "meaning": "sales_by_metal_and_stone"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales by stone",
+    "meaning": "sales_by_stone"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "stone sales",
+    "meaning": "sales_by_stone"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales stone",
+    "meaning": "sales_by_stone"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "stone report",
+    "meaning": "sales_by_stone"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales report stone",
+    "meaning": "sales_by_stone"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "report stone sales",
+    "meaning": "sales_by_stone"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "stone sales report",
+    "meaning": "sales_by_stone"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales stone today",
+    "meaning": "sales_by_stone"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "gis stone sales",
+    "meaning": "sales_by_stone"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "show stone sales",
+    "meaning": "sales_by_stone"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales by size",
+    "meaning": "sales_by_size"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "size sales",
+    "meaning": "sales_by_size"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales size",
+    "meaning": "sales_by_size"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "size report",
+    "meaning": "sales_by_size"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales report size",
+    "meaning": "sales_by_size"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "report size sales",
+    "meaning": "sales_by_size"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "size sales report",
+    "meaning": "sales_by_size"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales size today",
+    "meaning": "sales_by_size"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "gis size sales",
+    "meaning": "sales_by_size"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "show size sales",
+    "meaning": "sales_by_size"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales by collection",
+    "meaning": "sales_by_collection"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "collection sales",
+    "meaning": "sales_by_collection"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales collection",
+    "meaning": "sales_by_collection"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "collection report",
+    "meaning": "sales_by_collection"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales report collection",
+    "meaning": "sales_by_collection"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "report collection sales",
+    "meaning": "sales_by_collection"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "collection sales report",
+    "meaning": "sales_by_collection"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales collection today",
+    "meaning": "sales_by_collection"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "gis collection sales",
+    "meaning": "sales_by_collection"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "show collection sales",
+    "meaning": "sales_by_collection"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales by style",
+    "meaning": "sales_by_style"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "style sales",
+    "meaning": "sales_by_style"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales style",
+    "meaning": "sales_by_style"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "style report",
+    "meaning": "sales_by_style"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales report style",
+    "meaning": "sales_by_style"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "report style sales",
+    "meaning": "sales_by_style"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "style sales report",
+    "meaning": "sales_by_style"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales style today",
+    "meaning": "sales_by_style"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "gis style sales",
+    "meaning": "sales_by_style"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "show style sales",
+    "meaning": "sales_by_style"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales by salesperson",
+    "meaning": "sales_by_salesperson"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "salesperson sales",
+    "meaning": "sales_by_salesperson"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales salesperson",
+    "meaning": "sales_by_salesperson"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "salesperson report",
+    "meaning": "sales_by_salesperson"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales report salesperson",
+    "meaning": "sales_by_salesperson"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "report salesperson sales",
+    "meaning": "sales_by_salesperson"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "salesperson sales report",
+    "meaning": "sales_by_salesperson"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales salesperson today",
+    "meaning": "sales_by_salesperson"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "gis salesperson sales",
+    "meaning": "sales_by_salesperson"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "show salesperson sales",
+    "meaning": "sales_by_salesperson"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales by item",
+    "meaning": "sales_by_item"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "item sales",
+    "meaning": "sales_by_item"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales item",
+    "meaning": "sales_by_item"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "item report",
+    "meaning": "sales_by_item"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales report item",
+    "meaning": "sales_by_item"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "report item sales",
+    "meaning": "sales_by_item"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "item sales report",
+    "meaning": "sales_by_item"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales item today",
+    "meaning": "sales_by_item"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "gis item sales",
+    "meaning": "sales_by_item"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "show item sales",
+    "meaning": "sales_by_item"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales by stock aging",
+    "meaning": "sales_by_stock_aging"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "stock aging sales",
+    "meaning": "sales_by_stock_aging"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales stock aging",
+    "meaning": "sales_by_stock_aging"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "stock aging report",
+    "meaning": "sales_by_stock_aging"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales report stock aging",
+    "meaning": "sales_by_stock_aging"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "report stock aging sales",
+    "meaning": "sales_by_stock_aging"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "stock aging sales report",
+    "meaning": "sales_by_stock_aging"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "sales stock aging today",
+    "meaning": "sales_by_stock_aging"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "gis stock aging sales",
+    "meaning": "sales_by_stock_aging"
+  },
+  {
+    "route": "sales_report",
+    "prompt": "show stock aging sales",
+    "meaning": "sales_by_stock_aging"
+  }
+]

@@ -15,6 +15,7 @@ const scopeOptions = [
   { value: 'gis:product:write', label: 'Create products through GIS' },
   { value: 'gis:procurement:read', label: 'Read GIS purchase orders and inventory' },
   { value: 'gis:customers:read', label: 'Read customer birthdays and contact details through GIS' },
+  { value: 'gis:sales_reports:read', label: 'Read GIS sales reports' },
   { value: 'gis:procurement:write', label: 'Create or receive through GIS' },
   { value: 'document:import', label: 'Business-document import' },
   { value: 'document:procurement', label: 'Prepare a PO preview from an authorized document' },

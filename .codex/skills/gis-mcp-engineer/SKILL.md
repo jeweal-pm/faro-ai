@@ -16,6 +16,20 @@ The role brings over 10 years of production Node.js and Express.js experience. P
 4. Make the smallest scoped change; preserve unrelated working-tree edits and never print `.env` values or API keys.
 5. For Express routes, trace middleware order, authentication, permission checks, async error handling, and the existing response contract. Validate and bound inputs and queries; handle rejected promises and downstream failures without process crashes or leaking internals. Check affected callers before changing an API shape.
 
+## Keep MCP changes isolated
+
+- Keep MCP tools, schemas, authentication, tenant mapping, and MCP-only adapters under `src/mcp/**`. Treat FaroAI's ordinary HTTP integration endpoints as a separate feature, even when they share tenant credentials or GIS models.
+- Touch `src/app.js` only for the MCP bootstrap seam that is necessary: capture the MCP raw request body, mount `/mcp`, and start the MCP worker. Keep route-specific parsing in the relevant router and avoid changing global parsers or unrelated scheduled jobs for an MCP task.
+- Prefer calling existing GIS workflows from MCP through a small adapter. If an existing controller needs an MCP-only option, make it additive, default it to the prior behavior, opt in explicitly from MCP, and inspect every caller. Do not alter default GIS HTTP behavior to satisfy an MCP-only invariant.
+- Before finishing, classify each changed file as MCP implementation, required integration seam, or unrelated work. Remove unrelated edits only when they are known to belong to the current task and are safe to remove; preserve unexplained or user-owned working-tree changes.
+
+## Synchronize a branch without losing local work
+
+- Before syncing, record the current branch/upstream/commit and inspect `git status --short --untracked-files=all`. Never use reset, clean, force checkout, or broad stash as a shortcut around a dirty worktree.
+- Fetch the requested remote branch first, then inspect the incoming commit range and file conflicts before integrating. Use a fast-forward when possible; do not rebase or merge unrelated history unless the task requires it.
+- If incoming changes overlap local edits, preserve only the conflicting paths separately, keep `.env` and other credentials out of any stash/log, apply the update, then restore local edits and verify the resulting diff. Keep the backup stash until the user has confirmed the working tree is safe.
+- Finish by checking branch/upstream alignment, status, conflict markers, and `git diff --check`. Report incoming changes separately from pre-existing local modifications. Do not commit or push unless requested.
+
 ## Security and data boundaries
 
 - MCP is mounted at `/mcp` and currently uses the MCP SDK's Streamable HTTP transport. Verify mount/auth behavior in `src/app.js` and `src/mcp/router.js` before changing transport.

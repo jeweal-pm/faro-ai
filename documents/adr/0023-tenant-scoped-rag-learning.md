@@ -1,9 +1,10 @@
 # ADR-0023: Tenant-scoped Learning from approved RAG knowledge
 
-- **Status:** Accepted
+- **Status:** Accepted for tenant-local RAG learning; shared-training portion superseded by [ADR-0066](0066-tenant-isolated-learning-only.md)
 - **Date:** 2026-10-16
 - **Deciders:** FaroAI product owner and implementation team
 - **Related:** [ADR-0002 Qdrant](0002-use-qdrant-for-embed-db.md), [ADR-0003 tenant isolation](0003-use-tenant-id-for-design.md), [ADR-0012 consented improvement](0012-consented-model-improvement-and-training.md), [ADR-0022 local fine-tuning runner](0022-local-fine-tuning-runner.md)
+- **Supersession:** Any shared-training option described here is superseded by [ADR-0066](0066-tenant-isolated-learning-only.md). Tenant-local RAG learning remains in force.
 
 ## Context
 

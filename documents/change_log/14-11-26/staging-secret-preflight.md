@@ -44,3 +44,5 @@ The provisioner now runs from the release bundle and succeeds on EC2. The artifa
 Created a detailed Thai HTML incident report covering the staging deployment failures, owner-side AWS Secret/config changes, FaroAI code/workflow fixes, diagnostic path, commits, and successful final run 43582716647.
 
 Added a hosted-only Caddy ingress for `faroai.gis247.net`: public TCP 80/443 and UDP 443, automatic HTTPS certificate management, reverse proxy to the internal Backoffice service, persistent certificate/config volumes, bounded resources, and reduced Linux capabilities. Hosted API now uses the HTTPS public origin and Backoffice secure cookies are enabled. The Caddyfile is included in the release archive. Local Compose files are unchanged; both hosted and local Compose configurations passed quiet config validation.
+
+Updated the staging incident HTML report with Caddy/domain deployment details and verified HTTP 308 to HTTPS plus HTTPS 200. Clarified the source of runtime secrets versus existing host `.env`, hosted Compose constants, and GitHub Actions variables; no `.env` file was edited or uploaded.

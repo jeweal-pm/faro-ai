@@ -11,6 +11,18 @@ function formatBirthday(value: CustomerBirthdayLookup['customers'][number]['date
   return parts.length ? parts.join(' ') : 'Not recorded';
 }
 
+function formatNextBirthday(value: string | null | undefined, thai: boolean) {
+  const match = value?.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return 'Not recorded';
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return 'Not recorded';
+  const monthName = new Intl.DateTimeFormat(thai ? 'th-TH' : 'en', { month: 'long' })
+    .format(new Date(Date.UTC(year, month - 1, 1)));
+  return `${day} ${monthName} ${year}`;
+}
+
 function formatAddress(value: CustomerBirthdayLookup['customers'][number]['address']) {
   if (!value) return 'Not recorded';
   return [value.address, value.city, value.state, value.zipcode, value.country].filter(Boolean).join(', ') || 'Not recorded';
@@ -58,9 +70,10 @@ export default function CustomerBirthdayAssistant({ tenantId, prompt, onClose }:
     return () => { mounted = false; };
   }, [tenantId, prompt]);
 
+  const upcoming = Boolean(result?.filters.upcoming);
   const labels = thai
-    ? { title: 'วันเกิดลูกค้า', sub: 'ข้อมูลอ่านอย่างเดียวจาก GIS ของ tenant นี้', loading: 'กำลังค้นหาวันเกิดลูกค้า…', count: `แสดง ${result?.customers.length ?? 0} จาก ${result?.total ?? 0} รายการ`, none: 'ไม่พบรายการลูกค้าที่ตรงกับเงื่อนไขวันเกิด', customer: 'ลูกค้า', birthday: 'วันเกิด', age: 'อายุ', address: 'ที่อยู่', phone: 'โทรศัพท์', email: 'อีเมล', year: 'ปี', truncated: `แสดง ${result?.customers.length ?? 0} รายการแรก ลองระบุวันเกิดหรือชื่อลูกค้าให้เฉพาะเจาะจงขึ้น` }
-    : { title: 'Customer birthdays', sub: 'Read-only results from this tenant’s GIS customer records.', loading: 'Searching customer birthdays…', count: `Showing ${result?.customers.length ?? 0} of ${result?.total ?? 0} matching customers`, none: 'No customer records matched this birthday request.', customer: 'Customer', birthday: 'Birthday', age: 'Age', address: 'Address', phone: 'Phone', email: 'Email', year: 'years', truncated: `Showing the first ${result?.customers.length ?? 0} matches. Narrow the date or customer name to see fewer results.` };
+    ? { title: 'วันเกิดลูกค้า', sub: 'ข้อมูลอ่านอย่างเดียวจาก GIS ของ tenant นี้', loading: 'กำลังค้นหาวันเกิดลูกค้า…', count: `แสดง ${result?.customers.length ?? 0} จาก ${result?.total ?? 0} รายการ`, none: 'ไม่พบรายการลูกค้าที่ตรงกับเงื่อนไขวันเกิด', customer: 'ลูกค้า', birthday: 'วันเกิด', nextBirthday: 'วันเกิดครั้งถัดไป', age: 'อายุ', address: 'ที่อยู่', phone: 'โทรศัพท์', email: 'อีเมล', year: 'ปี', truncated: `แสดง ${result?.customers.length ?? 0} รายการแรก ลองระบุวันเกิดหรือชื่อลูกค้าให้เฉพาะเจาะจงขึ้น` }
+    : { title: 'Customer birthdays', sub: 'Read-only results from this tenant’s GIS customer records.', loading: 'Searching customer birthdays…', count: `Showing ${result?.customers.length ?? 0} of ${result?.total ?? 0} matching customers`, none: 'No customer records matched this birthday request.', customer: 'Customer', birthday: 'Birthday', nextBirthday: 'Next birthday', age: 'Age', address: 'Address', phone: 'Phone', email: 'Email', year: 'years', truncated: `Showing the first ${result?.customers.length ?? 0} matches. Narrow the date or customer name to see fewer results.` };
 
   return <section className="catalog-results birthday-results" aria-live="polite" aria-label={labels.title}>
     <div className="birthday-results-heading">
@@ -74,10 +87,10 @@ export default function CustomerBirthdayAssistant({ tenantId, prompt, onClose }:
     {!busy && result && result.customers.length > 0 && <>
       <div className="birthday-count">{labels.count}</div>
       <div className="birthday-table-wrap"><table className="birthday-table">
-        <thead><tr><th>{labels.customer}</th><th>{labels.birthday}</th><th>{labels.age}</th><th>{labels.address}</th><th>{labels.phone}</th><th>{labels.email}</th></tr></thead>
+        <thead><tr><th>{labels.customer}</th><th>{upcoming ? labels.nextBirthday : labels.birthday}</th><th>{labels.age}</th><th>{labels.address}</th><th>{labels.phone}</th><th>{labels.email}</th></tr></thead>
         <tbody>{result.customers.map((customer, index) => <tr key={`${customer.name}-${index}`}>
           <td data-label={labels.customer}><strong>{customer.name || (thai ? 'ไม่พบชื่อ' : 'Name unavailable')}</strong></td>
-          <td data-label={labels.birthday}>{formatBirthday(customer.date_of_birth, thai)}</td>
+          <td data-label={upcoming ? labels.nextBirthday : labels.birthday}>{upcoming ? formatNextBirthday(customer.next_birthday, thai) : formatBirthday(customer.date_of_birth, thai)}</td>
           <td data-label={labels.age}>{customer.age === null ? '—' : `${customer.age} ${labels.year}`}</td>
           <td data-label={labels.address}><span className="birthday-contact"><MapPin size={13} />{formatAddress(customer.address)}</span></td>
           <td data-label={labels.phone}>{customer.phone ? <a className="birthday-contact" href={`tel:${customer.phone.replace(/[^+\d]/g, '')}`}><Phone size={13} />{customer.phone}</a> : '—'}</td>

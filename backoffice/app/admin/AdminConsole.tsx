@@ -1,13 +1,13 @@
 'use client';
 
 import Link from 'next/link';
-import { FormEvent, useEffect, useState } from 'react';
+import { FormEvent, useEffect, useRef, useState } from 'react';
 import { Activity, Boxes, BrainCircuit, Building2, Check, ChevronRight, CircleDollarSign, Database, KeyRound, LoaderCircle, LogIn, LogOut, Plus, Settings2, ShieldCheck, Sparkles, Workflow } from 'lucide-react';
 
 type ApiResult<T> = { success: boolean; data?: T; error?: string; message?: string };
-type Tenant = { id: string; name: string; status: string; available_credits: number; used_credits: number };
+type Tenant = { id: string; name: string; status: string; available_credits: number; used_credits: number; available_reindex_credits: number; reserved_reindex_credits: number; used_reindex_credits: number };
 type TenantMcpAdminUser = { id: string; email: string; status: 'active' | 'disabled'; created_at: string; updated_at: string; last_login_at: string | null };
-type Provider = { id: string; provider: string; name: string; endpoint_url: string; enabled: boolean; secret_hint: string | null; max_input_usd_per_million_tokens: number; max_output_usd_per_million_tokens: number; max_image_usd_per_image: number; discovered_model_count: number; eligible_model_count: number; models_synced_at: string | null; jev_eligible: boolean };
+type Provider = { id: string; provider: string; name: string; endpoint_url: string; enabled: boolean; secret_hint: string | null; max_input_usd_per_million_tokens: number; max_output_usd_per_million_tokens: number; max_embedding_input_usd_per_million_tokens: number; max_image_usd_per_image: number; max_product_image_tag_input_usd_per_million_tokens: number; max_product_image_tag_output_usd_per_million_tokens: number; discovered_model_count: number; eligible_model_count: number; models_synced_at: string | null; jev_eligible: boolean };
 type Job = { id: string; status: string; total_documents: number; completed_documents: number; collection_name: string; embedding_model: string; job_kind?: string; error_code: string | null };
 type AuditEvent = { id: string; actor_email: string | null; action: string; resource_type: string; created_at: string; tenant_id: string | null };
 type McpIntegration = 'gis' | 'gms' | 'erp' | 'custom';
@@ -62,7 +62,10 @@ export default function AdminConsole({ section }: { section: Section }) {
   const [tenantLoginPassword, setTenantLoginPassword] = useState('');
   const [tenantUsersLoading, setTenantUsersLoading] = useState(false);
   const [creditAmounts, setCreditAmounts] = useState<Record<string, string>>({});
-  const [providerDraft, setProviderDraft] = useState({ provider: 'openrouter', name: '', endpoint_url: 'https://openrouter.ai/api/v1', secret: '', max_input_usd_per_million_tokens: '', max_output_usd_per_million_tokens: '', max_image_usd_per_image: '0' });
+  const [reindexCreditAmounts, setReindexCreditAmounts] = useState<Record<string, string>>({});
+  const [reindexCreditReasons, setReindexCreditReasons] = useState<Record<string, string>>({});
+  const reindexCreditIdempotencyKeys = useRef<Record<string, string>>({});
+  const [providerDraft, setProviderDraft] = useState({ provider: 'openrouter', name: '', endpoint_url: 'https://openrouter.ai/api/v1', secret: '', max_input_usd_per_million_tokens: '', max_output_usd_per_million_tokens: '', max_embedding_input_usd_per_million_tokens: '0', max_image_usd_per_image: '0', max_product_image_tag_input_usd_per_million_tokens: '0', max_product_image_tag_output_usd_per_million_tokens: '0' });
   const [saving, setSaving] = useState(false);
 
   async function load() {
@@ -189,13 +192,41 @@ export default function AdminConsole({ section }: { section: Section }) {
     setCreditAmounts({ ...creditAmounts, [tenantId]: '' }); await load();
   }
 
+  async function grantReindexCredits(event: FormEvent<HTMLFormElement>, tenantId: string) {
+    event.preventDefault(); setSaving(true); setError('');
+    const amount = Number(reindexCreditAmounts[tenantId]);
+    const reason = reindexCreditReasons[tenantId]?.trim() ?? '';
+    const idempotencyKey = reindexCreditIdempotencyKeys.current[tenantId] ?? crypto.randomUUID();
+    reindexCreditIdempotencyKeys.current[tenantId] = idempotencyKey;
+    let result: ApiResult<unknown>;
+    try {
+      result = await adminApi(`/tenants/${tenantId}/reindex-credits`, { method: 'POST', body: JSON.stringify({
+        amount,
+        entry_type: amount > 0 ? 'grant' : 'adjustment',
+        reason,
+        idempotency_key: idempotencyKey,
+      }) });
+    } catch {
+      setSaving(false); setError('The reindex credit allocation could not be confirmed. Retry the same form to safely reuse its request key.'); return;
+    }
+    setSaving(false);
+    if (!result.success) { setError(result.message ?? 'Reindex credits could not be adjusted.'); return; }
+    delete reindexCreditIdempotencyKeys.current[tenantId];
+    setReindexCreditAmounts({ ...reindexCreditAmounts, [tenantId]: '' });
+    setReindexCreditReasons({ ...reindexCreditReasons, [tenantId]: '' });
+    await load();
+  }
+
   async function addProvider(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setSaving(true); setError('');
     const result = await adminApi<{ id: string }>('/providers', { method: 'POST', body: JSON.stringify({
       ...providerDraft,
       max_input_usd_per_million_tokens: Number(providerDraft.max_input_usd_per_million_tokens),
       max_output_usd_per_million_tokens: Number(providerDraft.max_output_usd_per_million_tokens),
+      max_embedding_input_usd_per_million_tokens: Number(providerDraft.max_embedding_input_usd_per_million_tokens),
       max_image_usd_per_image: Number(providerDraft.max_image_usd_per_image),
+      max_product_image_tag_input_usd_per_million_tokens: Number(providerDraft.max_product_image_tag_input_usd_per_million_tokens),
+      max_product_image_tag_output_usd_per_million_tokens: Number(providerDraft.max_product_image_tag_output_usd_per_million_tokens),
       enabled: true,
     }) });
     if (!result.success || !result.data?.id) { setSaving(false); setError(result.message ?? 'Provider could not be saved.'); return; }
@@ -262,7 +293,7 @@ export default function AdminConsole({ section }: { section: Section }) {
     { id: 'debug', label: 'Tenant Debug', icon: KeyRound },
     { id: 'learning', label: 'Learning & training', icon: Sparkles },
     { id: 'audit', label: 'Audit trail', icon: ShieldCheck },
-    { id: 'settings', label: 'Deployment', icon: Settings2 },
+    { id: 'settings', label: 'Runtime settings', icon: Settings2 },
   ];
 
   return <div className="admin-shell">
@@ -287,6 +318,9 @@ export default function AdminConsole({ section }: { section: Section }) {
           <section className="panel"><PanelTitle title="Tenant accounts" /><form className="inline-create" onSubmit={createTenant}><input value={tenantName} onChange={(event) => setTenantName(event.target.value)} placeholder="New tenant name" aria-label="New tenant name" required /><button className="primary-button compact" disabled={saving}><Plus size={15} /> Add tenant</button></form>
             <div className="table-wrap"><table><thead><tr><th>Tenant</th><th>Status</th><th>Available</th><th>Used</th><th>Grant / adjust credits</th><th>Access</th></tr></thead><tbody>{tenants.map((tenant) => <tr key={tenant.id}><td><b>{tenant.name}</b><small>{tenant.id}</small></td><td><span className={`status-pill ${tenant.status}`}>{tenant.status}</span></td><td>{Number(tenant.available_credits).toLocaleString()}</td><td>{Number(tenant.used_credits).toLocaleString()}</td><td><form className="credit-form" onSubmit={(event) => grantCredits(event, tenant.id)}><input type="number" aria-label={`Credits for ${tenant.name}`} value={creditAmounts[tenant.id] ?? ''} onChange={(event) => setCreditAmounts({ ...creditAmounts, [tenant.id]: event.target.value })} placeholder="+500 / -50" required /><button className="soft-button" disabled={saving}>Apply</button></form></td><td><button className="soft-button" type="button" onClick={() => void manageTenant(tenant)}>Manage</button></td></tr>)}</tbody></table></div>
           </section>
+          <section className="panel"><PanelTitle title="Product image reindex credits" /><p className="form-footnote">Separate from model request credits. The reindex worker will reserve units and consume one credit for each catalog image submitted to embedding, including local models and retries that make a new call.</p>
+            <div className="table-wrap"><table><thead><tr><th>Tenant</th><th>Available</th><th>Reserved</th><th>Used</th><th>Grant / adjust reindex credits</th></tr></thead><tbody>{tenants.map((tenant) => <tr key={tenant.id}><td><b>{tenant.name}</b><small>{tenant.id}</small></td><td>{Number(tenant.available_reindex_credits).toLocaleString()}</td><td>{Number(tenant.reserved_reindex_credits).toLocaleString()}</td><td>{Number(tenant.used_reindex_credits).toLocaleString()}</td><td><form className="credit-form" onSubmit={(event) => grantReindexCredits(event, tenant.id)}><input type="number" aria-label={`Reindex credits for ${tenant.name}`} value={reindexCreditAmounts[tenant.id] ?? ''} onChange={(event) => { delete reindexCreditIdempotencyKeys.current[tenant.id]; setReindexCreditAmounts({ ...reindexCreditAmounts, [tenant.id]: event.target.value }); }} placeholder="+500 / -50" required /><input aria-label={`Reason for ${tenant.name} reindex credit adjustment`} value={reindexCreditReasons[tenant.id] ?? ''} onChange={(event) => { delete reindexCreditIdempotencyKeys.current[tenant.id]; setReindexCreditReasons({ ...reindexCreditReasons, [tenant.id]: event.target.value }); }} placeholder="Reason (required)" minLength={3} maxLength={500} required /><button className="soft-button" disabled={saving}>Apply</button></form></td></tr>)}</tbody></table></div>
+          </section>
           {managedTenantId && tenants.find((tenant) => tenant.id === managedTenantId) && <section className="panel tenant-access-panel">
             <PanelTitle title={`Manage ${tenants.find((tenant) => tenant.id === managedTenantId)?.name}`} />
             <form className="provider-form" onSubmit={saveTenantDetails}>
@@ -301,9 +335,9 @@ export default function AdminConsole({ section }: { section: Section }) {
             </div>
           </section>}
         </>}
-        {section === 'providers' && <><PageTitle eyebrow="MODEL ACCESS" title="AI providers" description="Set price limits per connection. FaroAI syncs model prices and filters eligible models before Jev selects one." />
+        {section === 'providers' && <><PageTitle eyebrow="MODEL ACCESS" title="AI providers" description="Set separate limits for chat models, product-embedding text, and image inference. Product embedding limits do not change Jev's chat model eligibility." />
           <div className="provider-grid">{providers.map((provider) => <article className="provider-card" key={provider.id}><div className="provider-head"><span className="provider-icon"><BrainCircuit size={18} /></span><span className={`status-pill ${provider.enabled ? 'active' : 'suspended'}`}>{provider.enabled ? 'enabled' : 'disabled'}</span></div><h3>{provider.name}</h3><p className="provider-kind">{provider.provider}</p><p className="provider-endpoint">{provider.endpoint_url}</p><ProviderPriceLimits provider={provider} onSaved={load} onError={setError} onNotice={setNotice} /><p className="secret-status"><ShieldCheck size={14} /> {provider.secret_hint ? `Credential ${provider.secret_hint}` : 'No credential stored'}</p></article>)}{providers.length === 0 && <Empty text="No provider connections configured yet." />}</div>
-          <section className="panel provider-form-panel"><PanelTitle title="Add provider connection" /><form className="provider-form" onSubmit={addProvider}><label>Provider<select value={providerDraft.provider} onChange={(event) => setProviderDraft({ ...providerDraft, provider: event.target.value, endpoint_url: event.target.value === 'openrouter' ? 'https://openrouter.ai/api/v1' : '' })}><option value="openrouter">OpenRouter</option><option value="ollama">Ollama</option><option value="lmstudio">LM Studio</option></select></label><label>Connection name<input value={providerDraft.name} onChange={(event) => setProviderDraft({ ...providerDraft, name: event.target.value })} required /></label><label className="wide-field">API endpoint<input type="url" value={providerDraft.endpoint_url} onChange={(event) => setProviderDraft({ ...providerDraft, endpoint_url: event.target.value })} placeholder="https:// or allowed local model host" required /></label><label className="wide-field">Provider API key<input type="password" value={providerDraft.secret} onChange={(event) => setProviderDraft({ ...providerDraft, secret: event.target.value })} autoComplete="new-password" placeholder="Stored encrypted; never shown again" required={providerDraft.provider === 'openrouter'} /></label><label>Maximum input price (USD / 1M tokens)<input type="number" min="0" max="10" step="any" value={providerDraft.max_input_usd_per_million_tokens} onChange={(event) => setProviderDraft({ ...providerDraft, max_input_usd_per_million_tokens: event.target.value })} required /></label><label>Maximum output price (USD / 1M tokens)<input type="number" min="0" max="10" step="any" value={providerDraft.max_output_usd_per_million_tokens} onChange={(event) => setProviderDraft({ ...providerDraft, max_output_usd_per_million_tokens: event.target.value })} required /></label><label>Maximum image price (USD / image)<input type="number" min="0" max="10" step="any" value={providerDraft.max_image_usd_per_image} onChange={(event) => setProviderDraft({ ...providerDraft, max_image_usd_per_image: event.target.value })} required /></label><button className="primary-button compact" disabled={saving}>{saving ? 'Savingâ€¦' : 'Save provider'}</button></form><p className="form-footnote">Each input and output limit must be $10 per 1M tokens or less. Image limits must be $10 per image or less. Models and token rates are discovered automatically. FaroAI enforces these limits; free or unknown-price models are excluded. Credentials are encrypted before storage.</p></section>
+          <section className="panel provider-form-panel"><PanelTitle title="Add provider connection" /><form className="provider-form" onSubmit={addProvider}><label>Provider<select value={providerDraft.provider} onChange={(event) => setProviderDraft({ ...providerDraft, provider: event.target.value, endpoint_url: event.target.value === 'openrouter' ? 'https://openrouter.ai/api/v1' : '' })}><option value="openrouter">OpenRouter</option><option value="ollama">Ollama</option><option value="lmstudio">LM Studio</option></select></label><label>Connection name<input value={providerDraft.name} onChange={(event) => setProviderDraft({ ...providerDraft, name: event.target.value })} required /></label><label className="wide-field">API endpoint<input type="url" value={providerDraft.endpoint_url} onChange={(event) => setProviderDraft({ ...providerDraft, endpoint_url: event.target.value })} placeholder="https:// or allowed local model host" required /></label><label className="wide-field">Provider API key<input type="password" value={providerDraft.secret} onChange={(event) => setProviderDraft({ ...providerDraft, secret: event.target.value })} autoComplete="new-password" placeholder="Stored encrypted; never shown again" required={providerDraft.provider === 'openrouter'} /></label><label>Maximum chat input price (USD / 1M tokens)<input type="number" min="0" max="10" step="any" value={providerDraft.max_input_usd_per_million_tokens} onChange={(event) => setProviderDraft({ ...providerDraft, max_input_usd_per_million_tokens: event.target.value })} required /></label><label>Maximum chat output price (USD / 1M tokens)<input type="number" min="0" max="10" step="any" value={providerDraft.max_output_usd_per_million_tokens} onChange={(event) => setProviderDraft({ ...providerDraft, max_output_usd_per_million_tokens: event.target.value })} required /></label><label>Maximum product-embedding text price (USD / 1M tokens)<input type="number" min="0" max="10" step="any" value={providerDraft.max_embedding_input_usd_per_million_tokens} onChange={(event) => setProviderDraft({ ...providerDraft, max_embedding_input_usd_per_million_tokens: event.target.value })} required /></label><label>Maximum image embedding price (USD / image)<input type="number" min="0" max="10" step="any" value={providerDraft.max_image_usd_per_image} onChange={(event) => setProviderDraft({ ...providerDraft, max_image_usd_per_image: event.target.value })} required /></label><label>Maximum product-image tag input price (USD / 1M tokens)<input type="number" min="0" max="10" step="any" value={providerDraft.max_product_image_tag_input_usd_per_million_tokens} onChange={(event) => setProviderDraft({ ...providerDraft, max_product_image_tag_input_usd_per_million_tokens: event.target.value })} required /></label><label>Maximum product-image tag output price (USD / 1M tokens)<input type="number" min="0" max="10" step="any" value={providerDraft.max_product_image_tag_output_usd_per_million_tokens} onChange={(event) => setProviderDraft({ ...providerDraft, max_product_image_tag_output_usd_per_million_tokens: event.target.value })} required /></label><button className="primary-button compact" disabled={saving}>{saving ? 'Saving…' : 'Save provider'}</button></form><p className="form-footnote">Chat input/output limits control Jev model eligibility. Product-image embedding input and image prices have separate limits. Visual tag generation has its own input/output token limits and does not change Jev eligibility. The tag limits default to $0, which keeps paid visual tagging disabled until an administrator sets them.</p></section>
         </>}
         {section === 'routing' && <><PageTitle eyebrow="REQUEST-TIME SELECTION" title="Jev model routing" description="Eligible models are derived from provider connection price limits. Configure only tenant request budgets; Jev selects a model automatically." />
           <section className="panel routing-panel">
@@ -335,7 +369,7 @@ export default function AdminConsole({ section }: { section: Section }) {
         {section === 'debug' && <><PageTitle eyebrow="TENANT-SCOPED DEBUG" title="Tenant Debug" description="Select a tenant, then sign in with that tenant's own administrator account to inspect its MCP configuration." /><TenantDebug tenants={tenants} /></>}
         {section === 'learning' && <><PageTitle eyebrow="CONSENTED IMPROVEMENT" title="Learning & training" description="Review opted-in AI interactions, add approved answers to tenant search, and prepare supervised fine-tuning datasets." /><LearningOperations tenants={tenants} /></>}
         {section === 'audit' && <><PageTitle eyebrow="ACCOUNTABILITY" title="Audit trail" description="Review platform changes and tenant operations." /><section className="panel">{audit.map((event) => <div className="audit-row roomy" key={event.id}><span className="audit-icon"><ShieldCheck size={13} /></span><div><b>{event.action.replaceAll('.', ' ')}</b><small>{event.actor_email ?? 'System'} Â· {event.resource_type} Â· {event.tenant_id ? `tenant ${event.tenant_id.slice(0, 8)}â€¦` : 'platform'} Â· {new Date(event.created_at).toLocaleString()}</small></div></div>)}</section></>}
-        {section === 'settings' && <><PageTitle eyebrow="DEPLOYMENT CONFIGURATION" title="Runtime settings" description="Deployment values are read-only. Root-controlled runtime policies apply to all tenants." /><McpToolDefaults /><RuntimeSettings /></>}
+        {section === 'settings' && <><PageTitle eyebrow="DEPLOYMENT CONFIGURATION" title="Runtime settings" description="Deployment values are read-only. Root-controlled runtime policies apply to all tenants." /><McpToolDefaults /><RuntimeSettings /><ProductImageEmbeddingModelSettings /><ProductImageTagModelSettings /></>}
       </div>
     </main>
   </div>;
@@ -374,13 +408,19 @@ function BaseSkills() {
 function ProviderPriceLimits({ provider, onSaved, onError, onNotice }: { provider: Provider; onSaved: () => Promise<void>; onError: (message: string) => void; onNotice: (message: string) => void }) {
   const [inputLimit, setInputLimit] = useState(String(provider.max_input_usd_per_million_tokens));
   const [outputLimit, setOutputLimit] = useState(String(provider.max_output_usd_per_million_tokens));
+  const [embeddingInputLimit, setEmbeddingInputLimit] = useState(String(provider.max_embedding_input_usd_per_million_tokens));
   const [imageLimit, setImageLimit] = useState(String(provider.max_image_usd_per_image));
+  const [tagInputLimit, setTagInputLimit] = useState(String(provider.max_product_image_tag_input_usd_per_million_tokens));
+  const [tagOutputLimit, setTagOutputLimit] = useState(String(provider.max_product_image_tag_output_usd_per_million_tokens));
   const [syncing, setSyncing] = useState(false);
   useEffect(() => {
     setInputLimit(String(provider.max_input_usd_per_million_tokens));
     setOutputLimit(String(provider.max_output_usd_per_million_tokens));
+    setEmbeddingInputLimit(String(provider.max_embedding_input_usd_per_million_tokens));
     setImageLimit(String(provider.max_image_usd_per_image));
-  }, [provider.id, provider.max_input_usd_per_million_tokens, provider.max_output_usd_per_million_tokens, provider.max_image_usd_per_image]);
+    setTagInputLimit(String(provider.max_product_image_tag_input_usd_per_million_tokens));
+    setTagOutputLimit(String(provider.max_product_image_tag_output_usd_per_million_tokens));
+  }, [provider.id, provider.max_input_usd_per_million_tokens, provider.max_output_usd_per_million_tokens, provider.max_embedding_input_usd_per_million_tokens, provider.max_image_usd_per_image, provider.max_product_image_tag_input_usd_per_million_tokens, provider.max_product_image_tag_output_usd_per_million_tokens]);
 
   async function discover() {
     setSyncing(true); onError(''); onNotice('');
@@ -395,34 +435,66 @@ function ProviderPriceLimits({ provider, onSaved, onError, onNotice }: { provide
     event.preventDefault();
     const input = Number(inputLimit);
     const output = Number(outputLimit);
+    const embeddingInput = Number(embeddingInputLimit);
     const image = Number(imageLimit);
-    if (!Number.isFinite(input) || input < 0 || input > 10 || !Number.isFinite(output) || output < 0 || output > 10 || !Number.isFinite(image) || image < 0 || image > 10) {
-      onError('Enter token limits from $0 to $10 per 1M tokens and image limits from $0 to $10 per image.');
+    const tagInput = Number(tagInputLimit);
+    const tagOutput = Number(tagOutputLimit);
+    if (![input, output, embeddingInput, image, tagInput, tagOutput].every((value) => Number.isFinite(value) && value >= 0 && value <= 10)) {
+      onError('Enter chat, embedding, and product-image tag token limits from $0 to $10 per 1M tokens, and image limits from $0 to $10 per image.');
       return;
     }
     onError(''); onNotice('');
     setSyncing(true);
-    const result = await adminApi(`/providers/${provider.id}/price-limits`, { method: 'PUT', body: JSON.stringify({ max_input_usd_per_million_tokens: input, max_output_usd_per_million_tokens: output, max_image_usd_per_image: image }) });
-    if (!result.success) { setSyncing(false); onError(result.message ?? 'Provider price limits could not be saved.'); return; }
-    const discovery = await adminApi<{ count: number; eligible_count: number }>(`/providers/${provider.id}/models/discover`, { method: 'POST', body: '{}' });
-    setSyncing(false);
-    await onSaved();
-    if (!discovery.success) {
-      onError(`Limits saved, but the provider catalog could not be refreshed: ${discovery.message ?? 'check the connection and try again.'}`);
-      return;
+    try {
+      const result = await adminApi<{
+        max_embedding_input_usd_per_million_tokens: number;
+        max_product_image_tag_input_usd_per_million_tokens: number;
+        max_product_image_tag_output_usd_per_million_tokens: number;
+      }>(`/providers/${provider.id}/price-limits`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          max_input_usd_per_million_tokens: input,
+          max_output_usd_per_million_tokens: output,
+          max_embedding_input_usd_per_million_tokens: embeddingInput,
+          max_image_usd_per_image: image,
+          max_product_image_tag_input_usd_per_million_tokens: tagInput,
+          max_product_image_tag_output_usd_per_million_tokens: tagOutput,
+        }),
+      });
+      if (!result.success) {
+        onError(result.message ?? 'Provider price limits could not be saved.');
+        return;
+      }
+      const savedEmbeddingLimit = result.data?.max_embedding_input_usd_per_million_tokens;
+      const savedTagInput = result.data?.max_product_image_tag_input_usd_per_million_tokens;
+      const savedTagOutput = result.data?.max_product_image_tag_output_usd_per_million_tokens;
+      if (typeof savedEmbeddingLimit !== 'number' || Math.abs(savedEmbeddingLimit - embeddingInput) > 1e-9
+          || typeof savedTagInput !== 'number' || Math.abs(savedTagInput - tagInput) > 1e-9
+          || typeof savedTagOutput !== 'number' || Math.abs(savedTagOutput - tagOutput) > 1e-9) {
+        onError('The server did not confirm the product embedding and visual-tag price limits. Reload the page and check the saved values.');
+        return;
+      }
+      await onSaved();
+      onNotice(`Limits saved. Product-embedding text cap: $${savedEmbeddingLimit}/1M tokens; visual-tag caps: $${savedTagInput}/1M input and $${savedTagOutput}/1M output. Chat model eligibility is unchanged.`);
+    } catch {
+      onError('Could not confirm the save. Reload the page and check the stored limit before trying again.');
+    } finally {
+      setSyncing(false);
     }
-    onNotice(`Limits saved. ${discovery.data?.eligible_count ?? 0} paid models fit these limits and are available for Jev to choose.`);
   }
 
   return <div className="provider-pricing">
     <div className="provider-model-toolbar"><div><b>Automatic model eligibility</b><small>{provider.eligible_model_count} eligible from {provider.discovered_model_count} discovered</small></div><button className="secondary-button" type="button" disabled={syncing} onClick={() => void discover()}>{syncing ? 'Syncingâ€¦' : 'Refresh catalog'}</button></div>
     <form className="provider-form provider-limit-form" onSubmit={saveLimits}>
-      <label>Maximum input price (USD / 1M tokens)<input aria-label={`${provider.name} maximum input price`} type="number" min="0" max="10" step="any" value={inputLimit} onChange={(event) => setInputLimit(event.target.value)} required /></label>
-      <label>Maximum output price (USD / 1M tokens)<input aria-label={`${provider.name} maximum output price`} type="number" min="0" max="10" step="any" value={outputLimit} onChange={(event) => setOutputLimit(event.target.value)} required /></label>
-      <label>Maximum image price (USD / image)<input aria-label={`${provider.name} maximum image price`} type="number" min="0" max="10" step="any" value={imageLimit} onChange={(event) => setImageLimit(event.target.value)} required /></label>
+      <label>Maximum chat input price (USD / 1M tokens)<input aria-label={`${provider.name} maximum chat input price`} type="number" min="0" max="10" step="any" value={inputLimit} onChange={(event) => setInputLimit(event.target.value)} required /></label>
+      <label>Maximum chat output price (USD / 1M tokens)<input aria-label={`${provider.name} maximum chat output price`} type="number" min="0" max="10" step="any" value={outputLimit} onChange={(event) => setOutputLimit(event.target.value)} required /></label>
+      <label>Maximum product-embedding text price (USD / 1M tokens)<input aria-label={`${provider.name} maximum product-embedding text price`} type="number" min="0" max="10" step="any" value={embeddingInputLimit} onChange={(event) => setEmbeddingInputLimit(event.target.value)} required /></label>
+      <label>Maximum image embedding price (USD / image)<input aria-label={`${provider.name} maximum image embedding price`} type="number" min="0" max="10" step="any" value={imageLimit} onChange={(event) => setImageLimit(event.target.value)} required /></label>
+      <label>Maximum product-image tag input price (USD / 1M tokens)<input aria-label={`${provider.name} maximum product-image tag input price`} type="number" min="0" max="10" step="any" value={tagInputLimit} onChange={(event) => setTagInputLimit(event.target.value)} required /></label>
+      <label>Maximum product-image tag output price (USD / 1M tokens)<input aria-label={`${provider.name} maximum product-image tag output price`} type="number" min="0" max="10" step="any" value={tagOutputLimit} onChange={(event) => setTagOutputLimit(event.target.value)} required /></label>
       <button className="soft-button" type="submit" disabled={syncing}>{syncing ? 'Refreshing catalog…' : 'Save limits'}</button>
     </form>
-    <small>{provider.provider === 'openrouter' ? (provider.jev_eligible ? 'Jev 1.13 routing is ready on this connection. ' : 'Jev 1.13 needs an enabled OpenRouter connection, a saved API key, and an input limit of at least $0.042 / 1M tokens. ') : ''}{provider.models_synced_at ? `Last catalog sync ${new Date(provider.models_synced_at).toLocaleString()}. ` : 'Catalog has not been synced yet. '}{' '}Synced provider rates are refreshed automatically. Free and unknown-price models are excluded; there is no per-model selection.</small>
+    <small>{provider.provider === 'openrouter' ? (provider.jev_eligible ? 'Jev 1.13 chat routing is ready on this connection. ' : 'Jev 1.13 needs an enabled OpenRouter connection, a saved API key, and a chat input limit of at least $0.042 / 1M tokens. ') : ''}Product-image embedding and visual-tag generation use independent price caps; neither cap changes Jev chat model eligibility. {provider.models_synced_at ? `Last catalog sync ${new Date(provider.models_synced_at).toLocaleString()}. ` : 'Catalog has not been synced yet. '}{' '}Synced provider rates are refreshed automatically. Free and unknown-price models are excluded from Jev. Tag models are separately selected in Runtime settings.</small>
   </div>;
 }
 
@@ -824,13 +896,227 @@ function RuntimeSettings() {
   </>;
 }
 
+type ProductImageEmbeddingModelOption = {
+  model_id: string;
+  provider: string;
+  display_name: string;
+  default_vector_dimension: number;
+  recommendation: string;
+  description: string;
+};
+
+type ProductImageProviderReadiness = {
+  name: string;
+  ready: boolean;
+  enabled: boolean;
+  credential_saved: boolean;
+  model_discovered: boolean;
+  pricing_present: boolean;
+  embedding_input_usd_per_million_tokens: number | null;
+  max_embedding_input_usd_per_million_tokens: number;
+  image_usd_per_image: number | null;
+  max_image_usd_per_image: number;
+  embedding_input_price_available: boolean;
+  within_embedding_input_cap: boolean;
+  image_price_available: boolean;
+  within_image_cap: boolean;
+  price_verified: boolean;
+};
+
+function ProductImageEmbeddingModelSettings() {
+  const [models, setModels] = useState<ProductImageEmbeddingModelOption[]>([]);
+  const [providerReadiness, setProviderReadiness] = useState<ProductImageProviderReadiness[]>([]);
+  const [openrouterReady, setOpenrouterReady] = useState(false);
+  const [selectedModel, setSelectedModel] = useState('');
+  const [savedModel, setSavedModel] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    void adminApi<{ selected_model: string | null; models: ProductImageEmbeddingModelOption[]; openrouter_ready: boolean; provider_readiness: ProductImageProviderReadiness[] }>('/system/product-image-embedding-model')
+      .then((result) => {
+        if (!active) return;
+        if (!result.success || !result.data) throw new Error(result.message ?? 'Embedding model settings could not be loaded.');
+        const current = result.data.selected_model ?? '';
+        setModels(result.data.models ?? []);
+        setProviderReadiness(result.data.provider_readiness ?? []);
+        setOpenrouterReady(result.data.openrouter_ready === true);
+        setSelectedModel(current);
+        setSavedModel(current);
+      })
+      .catch((loadError) => { if (active) setError(loadError instanceof Error ? loadError.message : 'Embedding model settings could not be loaded.'); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, []);
+
+  async function saveModel() {
+    if (!selectedModel || selectedModel === savedModel) return;
+    setSaving(true); setError(''); setNotice('');
+    try {
+      const result = await adminApi<{ selected_model: string; configuration_only: boolean }>('/system/product-image-embedding-model', {
+        method: 'PUT', body: JSON.stringify({ model_id: selectedModel }),
+      });
+      if (!result.success || !result.data) throw new Error(result.message ?? 'The embedding model preference could not be saved.');
+      setSavedModel(result.data.selected_model);
+      setSelectedModel(result.data.selected_model);
+      setNotice('Embedding model preference saved. This does not start indexing or call the model.');
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : 'The embedding model preference could not be saved.');
+    } finally { setSaving(false); }
+  }
+
+  const selected = models.find((model) => model.model_id === selectedModel);
+  return <section className="panel product-image-embedding-setting">
+    <div className="panel-title"><h2>Product image embedding model</h2><span className="status-pill pending">Configuration only</span></div>
+    <p className="form-footnote">Choose one fixed model for the shared product-image collection. This is a platform-wide preference; Jev will not choose a different embedding model per request or tenant. The OpenRouter API key is configured separately under <b>AI providers</b>.</p>
+    {loading ? <p role="status">Loading embedding model options…</p> : <>
+      <label className="product-image-embedding-select">Embedding model
+        <select value={selectedModel} onChange={(event) => { setSelectedModel(event.target.value); setNotice(''); }} disabled={saving}>
+          <option value="">Choose a model</option>
+          {models.map((model) => <option key={model.model_id} value={model.model_id}>{model.display_name} — {model.provider} ({model.recommendation})</option>)}
+        </select>
+      </label>
+      {selected && <div className="product-image-embedding-details"><b>{selected.provider} · <code>{selected.model_id}</code></b><p>Default vector dimension: {selected.default_vector_dimension}. {selected.description}</p></div>}
+      {selected && <div className={`product-image-embedding-readiness ${openrouterReady ? 'ready' : 'blocked'}`} role="status">
+        <b>OpenRouter: {openrouterReady ? 'ready for this model' : 'setup required'}</b>
+        {providerReadiness.length === 0 ? <p>No OpenRouter provider connection found. Open <b>AI providers</b>, add the API key, and save the connection.</p> : <ul>{providerReadiness.map((provider) => <li key={provider.name}>
+          <b>{provider.name}</b>: {provider.ready ? 'ready' : [
+            !provider.enabled && 'enable the connection',
+            !provider.credential_saved && 'save its API key',
+            !provider.model_discovered && 'refresh the OpenRouter model and embedding catalogs',
+          (provider.model_discovered && (!provider.pricing_present || !provider.embedding_input_price_available || !provider.image_price_available || !provider.price_verified)) && 'refresh the catalog to sync recent image and embedding-text prices for this model',
+          (provider.pricing_present && provider.embedding_input_price_available && provider.price_verified && !provider.within_embedding_input_cap) && 'raise the product-embedding text price cap to cover the listed input rate',
+            (provider.pricing_present && provider.image_price_available && provider.price_verified && !provider.within_image_cap) && 'raise the maximum image price cap to cover the listed price',
+          ].filter(Boolean).join('; ')}
+          {typeof provider.embedding_input_usd_per_million_tokens === 'number' && ` · text input $${provider.embedding_input_usd_per_million_tokens}/1M tokens (cap $${provider.max_embedding_input_usd_per_million_tokens}/1M)`}
+          {typeof provider.image_usd_per_image === 'number' && ` · image $${provider.image_usd_per_image}/image (cap $${provider.max_image_usd_per_image}/image)`}
+        </li>)}</ul>}
+        <p>To configure it: go to <b>AI providers</b>, set the separate product-embedding text input cap and image price cap, save, then click <b>Refresh catalog</b>. Return here after the provider lists recent verified prices within both caps.</p>
+      </div>}
+      <p className="product-image-embedding-warning"><b>Provider checks apply before dispatch.</b> Tenant image reindex uses this selected OpenRouter model only when its connection, recent verified image and text-input prices, and both separate caps are valid. Chat token limits do not control product embedding. Saving this preference never sends an image. Reindexing starts only when a tenant administrator previews the catalog and confirms Start; changing models creates a separate versioned Qdrant collection.</p>
+      <button className="soft-button" type="button" onClick={() => void saveModel()} disabled={saving || !selectedModel || selectedModel === savedModel}>{saving ? 'Saving…' : 'Save model preference'}</button>
+      {error && <p className="form-error" role="alert">{error}</p>}{notice && <p className="admin-notice" role="status">{notice}</p>}
+    </>}
+  </section>;
+}
+
+type ProductImageTagModelOption = {
+  model_id: string;
+  provider: string;
+  display_name: string;
+  recommendation: string;
+  description: string;
+};
+
+type ProductImageTagProviderReadiness = {
+  name: string;
+  ready: boolean;
+  enabled: boolean;
+  credential_saved: boolean;
+  model_discovered: boolean;
+  input_usd_per_million_tokens: number | null;
+  output_usd_per_million_tokens: number | null;
+  max_input_usd_per_million_tokens: number;
+  max_output_usd_per_million_tokens: number;
+  input_price_available: boolean;
+  output_price_available: boolean;
+  within_input_cap: boolean;
+  within_output_cap: boolean;
+  price_verified: boolean;
+};
+
+function ProductImageTagModelSettings() {
+  const [models, setModels] = useState<ProductImageTagModelOption[]>([]);
+  const [providerReadiness, setProviderReadiness] = useState<ProductImageTagProviderReadiness[]>([]);
+  const [selectedModel, setSelectedModel] = useState('');
+  const [savedModel, setSavedModel] = useState('');
+  const [openrouterReady, setOpenrouterReady] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    void adminApi<{ selected_model: string | null; models: ProductImageTagModelOption[]; openrouter_ready: boolean; provider_readiness: ProductImageTagProviderReadiness[] }>('/system/product-image-tag-model')
+      .then((result) => {
+        if (!active) return;
+        if (!result.success || !result.data) throw new Error(result.message ?? 'Visual tag model settings could not be loaded.');
+        const current = result.data.selected_model ?? '';
+        setModels(result.data.models ?? []);
+        setProviderReadiness(result.data.provider_readiness ?? []);
+        setOpenrouterReady(result.data.openrouter_ready === true);
+        setSelectedModel(current);
+        setSavedModel(current);
+      })
+      .catch((loadError) => { if (active) setError(loadError instanceof Error ? loadError.message : 'Visual tag model settings could not be loaded.'); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, []);
+
+  async function saveModel() {
+    if (!selectedModel || selectedModel === savedModel) return;
+    setSaving(true); setError(''); setNotice('');
+    try {
+      const result = await adminApi<{ selected_model: string; configuration_only: boolean }>('/system/product-image-tag-model', {
+        method: 'PUT', body: JSON.stringify({ model_id: selectedModel }),
+      });
+      if (!result.success || !result.data) throw new Error(result.message ?? 'The visual tag model preference could not be saved.');
+      setSavedModel(result.data.selected_model);
+      setSelectedModel(result.data.selected_model);
+      setNotice('Visual tag model preference saved. This does not call the model or start indexing.');
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : 'The visual tag model preference could not be saved.');
+    } finally { setSaving(false); }
+  }
+
+  const selected = models.find((model) => model.model_id === selectedModel);
+  return <section className="panel product-image-embedding-setting">
+    <div className="panel-title"><h2>Product image visual tag model</h2><span className="status-pill pending">Configuration only</span></div>
+    <p className="form-footnote">This model inspects each product image and creates separate visual tags. The tags are stored per tenant and joined with the GIS metadata text before the selected embedding model builds the searchable vector.</p>
+    {loading ? <p role="status">Loading visual tag model options…</p> : <>
+      <label className="product-image-embedding-select">Visual tag model
+        <select value={selectedModel} onChange={(event) => { setSelectedModel(event.target.value); setNotice(''); }} disabled={saving}>
+          <option value="">Choose a model</option>
+          {models.map((model) => <option key={model.model_id} value={model.model_id}>{model.display_name} — {model.provider} ({model.recommendation})</option>)}
+        </select>
+      </label>
+      {selected && <div className="product-image-embedding-details"><b>{selected.provider} · <code>{selected.model_id}</code></b><p>{selected.description}</p></div>}
+      <div className={`product-image-embedding-readiness ${openrouterReady ? 'ready' : 'blocked'}`} role="status">
+        <b>OpenRouter: {openrouterReady ? 'ready for visual tagging' : 'setup required'}</b>
+        {!selectedModel && <p>Choose a visual tag model. Reindex preview will not call OpenRouter.</p>}
+        {selectedModel && providerReadiness.length === 0 && <p>No OpenRouter provider connection found. Open <b>AI providers</b>, add an API key, set the separate tag input/output price limits, and refresh the catalog.</p>}
+        {!!selectedModel && !!providerReadiness.length && <ul>{providerReadiness.map((provider) => <li key={provider.name}>
+          <b>{provider.name}</b>: {provider.ready ? 'ready' : [
+            !provider.enabled && 'enable the connection',
+            !provider.credential_saved && 'save its API key',
+            !provider.model_discovered && 'refresh the OpenRouter model catalog',
+            (!provider.input_price_available || !provider.output_price_available || !provider.price_verified) && 'refresh recent input/output prices',
+            (provider.input_price_available && provider.price_verified && !provider.within_input_cap) && 'raise the product-image tag input cap',
+            (provider.output_price_available && provider.price_verified && !provider.within_output_cap) && 'raise the product-image tag output cap',
+          ].filter(Boolean).join('; ')}
+          {typeof provider.input_usd_per_million_tokens === 'number' && ` · input $${provider.input_usd_per_million_tokens}/1M (cap $${provider.max_input_usd_per_million_tokens}/1M)`}
+          {typeof provider.output_usd_per_million_tokens === 'number' && ` · output $${provider.output_usd_per_million_tokens}/1M (cap $${provider.max_output_usd_per_million_tokens}/1M)`}
+        </li>)}</ul>}
+        <p>Configure the visual tag input/output caps under <b>AI providers</b>, then refresh the provider catalog. Rates are checked again before a tenant starts reindex.</p>
+      </div>
+      <p className="product-image-embedding-warning"><b>Tags are generated only after Start reindex.</b> Preview remains metadata-only. One tenant reindex credit covers one image tagging-and-embedding attempt. Generated tags describe visible appearance and do not claim gemstone identity, metal composition or purity, brand, price, or stock.</p>
+      <button className="soft-button" type="button" onClick={() => void saveModel()} disabled={saving || !selectedModel || selectedModel === savedModel}>{saving ? 'Saving…' : 'Save tag model preference'}</button>
+      {error && <p className="form-error" role="alert">{error}</p>}{notice && <p className="admin-notice" role="status">{notice}</p>}
+    </>}
+  </section>;
+}
+
 type LearningCandidate = {
   id: string; question: string; generated_answer: string; preferred_answer: string | null;
   provider: string; model: string; language: string; source_refs: Array<{ kind: string; id: string; label: string }>;
   origin: 'interaction' | 'rag_document'; rag_training_consent: boolean;
-  rag_consent: boolean; local_consent: boolean; shared_consent: boolean;
+  rag_consent: boolean; local_consent: boolean;
   review_status: string; rag_approved: boolean; local_training_approved: boolean;
-  shared_training_approved: boolean; rag_status: string; created_at: string; expires_at: string;
+  rag_status: string; created_at: string; expires_at: string;
 };
 
 type LearningDocument = { id: string; title: string; language: string; content_version: string; status: string };
@@ -842,13 +1128,11 @@ function LearningOperations({ tenants }: { tenants: Tenant[] }) {
   const [selectedDocuments, setSelectedDocuments] = useState<string[]>([]);
   const [settings, setSettings] = useState<{
     local_training_authorized: boolean; local_authorization_reference: string | null;
-    shared_training_authorized: boolean; authorization_reference: string | null;
   } | null>(null);
-  const [runtime, setRuntime] = useState<{ deployment_mode: string; tenant_mode: string; local_llm_enabled: boolean; shared_training_enabled: boolean } | null>(null);
-  const [reference, setReference] = useState('');
+  const [runtime, setRuntime] = useState<{ deployment_mode: string; tenant_mode: string; local_llm_enabled: boolean } | null>(null);
   const [localReference, setLocalReference] = useState('');
   const [answers, setAnswers] = useState<Record<string, string>>({});
-  const [promotions, setPromotions] = useState<Record<string, { rag: boolean; local: boolean; shared: boolean }>>({});
+  const [promotions, setPromotions] = useState<Record<string, { rag: boolean; local: boolean }>>({});
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -864,17 +1148,16 @@ function LearningOperations({ tenants }: { tenants: Tenant[] }) {
     setPromotions({}); setAnswers({});
     void Promise.all([
       adminApi<{ items: LearningCandidate[] }>(`/tenants/${tenantId}/learning/candidates?limit=50`),
-      adminApi<{ local_training_authorized: boolean; local_authorization_reference: string | null; shared_training_authorized: boolean; authorization_reference: string | null }>(`/tenants/${tenantId}/learning/settings`),
+      adminApi<{ local_training_authorized: boolean; local_authorization_reference: string | null }>(`/tenants/${tenantId}/learning/settings`),
       adminApi<{ items: LearningDocument[] }>(`/tenants/${tenantId}/knowledge/documents?limit=100`),
     ]).then(([candidateResult, settingsResult, documentResult]) => {
       if (!active) return;
       setCandidates(candidateResult.data?.items ?? []);
-      setSettings(settingsResult.data ?? { local_training_authorized: false, local_authorization_reference: null, shared_training_authorized: false, authorization_reference: null });
+      setSettings(settingsResult.data ?? { local_training_authorized: false, local_authorization_reference: null });
       setDocuments(documentResult.data?.items?.filter((document) => document.status === 'approved') ?? []);
       setSelectedDocuments([]);
       setPromotions({});
       setAnswers({});
-      setReference(settingsResult.data?.authorization_reference ?? '');
       setLocalReference(settingsResult.data?.local_authorization_reference ?? '');
       if (!candidateResult.success || !settingsResult.success || !documentResult.success) setError(candidateResult.message ?? settingsResult.message ?? documentResult.message ?? 'Learning data could not be loaded.');
     }).catch(() => { if (active) setError('Learning data could not be loaded.'); })
@@ -886,7 +1169,6 @@ function LearningOperations({ tenants }: { tenants: Tenant[] }) {
     const selected = promotions[candidate.id] ?? {
       rag: candidate.rag_consent,
       local: (candidate.local_consent || candidate.rag_training_consent) && tenantLocalLearningAllowed,
-      shared: false,
     };
     const result = await adminApi(`/tenants/${tenantId}/learning/candidates/${candidate.id}/review`, {
       method: 'POST', body: JSON.stringify({
@@ -894,7 +1176,6 @@ function LearningOperations({ tenants }: { tenants: Tenant[] }) {
         preferred_answer: reviewStatus === 'approved' ? (answers[candidate.id] ?? candidate.generated_answer) : undefined,
         add_to_rag: reviewStatus === 'approved' && selected.rag,
         add_to_local_training: reviewStatus === 'approved' && selected.local,
-        add_to_shared_training: reviewStatus === 'approved' && selected.shared,
       }),
     });
     if (!result.success) { setError(result.message ?? 'Candidate review failed.'); return; }
@@ -907,13 +1188,12 @@ function LearningOperations({ tenants }: { tenants: Tenant[] }) {
     if (result.success) setCandidates(result.data?.items ?? []);
   }
 
-  async function saveSharedAuthorization() {
+  async function saveLearningAuthorization() {
     if (!settings) return;
     setBusy(true); setError(''); setNotice('');
     const result = await adminApi(`/tenants/${tenantId}/learning/settings`, {
       method: 'PUT', body: JSON.stringify({
         local_training_authorized: settings.local_training_authorized, local_authorization_reference: localReference,
-        shared_training_authorized: settings.shared_training_authorized, authorization_reference: reference,
       }),
     });
     setBusy(false);
@@ -943,8 +1223,8 @@ function LearningOperations({ tenants }: { tenants: Tenant[] }) {
     await refreshCandidates();
   }
 
-  async function exportDataset(scope: 'local' | 'shared') {
-    const path = scope === 'shared' ? '/learning/datasets/shared/export' : `/tenants/${tenantId}/learning/datasets/local/export`;
+  async function exportDataset() {
+    const path = `/tenants/${tenantId}/learning/datasets/local/export`;
     setBusy(true); setError(''); setNotice('');
     try {
       const response = await fetch(`/api/admin${path}`, { credentials: 'same-origin', cache: 'no-store' });
@@ -972,9 +1252,8 @@ function LearningOperations({ tenants }: { tenants: Tenant[] }) {
       <div className="learning-toolbar"><label>Tenant<select value={tenantId} onChange={(event) => { setTenantId(event.target.value); setNotice(''); }}>
         {tenants.map((tenant) => <option key={tenant.id} value={tenant.id}>{tenant.name}</option>)}
       </select></label><div className="learning-export-actions">
-        <button className="secondary-button" type="button" disabled={busy || !tenantLocalLearningAllowed} onClick={() => void exportDataset('local')}>Export this tenant's fine-tuning dataset</button>
+        <button className="secondary-button" type="button" disabled={busy || !tenantLocalLearningAllowed} onClick={() => void exportDataset()}>Export this tenant's fine-tuning dataset</button>
         {tenantLocalLearningAllowed && <a className="secondary-button" href="/local-training/train_lora.py" download>Download training runner</a>}
-        <button className="secondary-button" type="button" disabled={busy || !runtime?.shared_training_enabled} onClick={() => void exportDataset('shared')}>Export shared dataset</button>
       </div></div>
       {tenantLocalLearningAllowed && <div className="local-training-runner">
         <strong>Run local fine-tuning on a separate workstation</strong>
@@ -984,14 +1263,8 @@ function LearningOperations({ tenants }: { tenants: Tenant[] }) {
       <div className="learning-authorization">
         <label><input type="checkbox" checked={settings?.local_training_authorized ?? false} onChange={(event) => setSettings((current) => current ? { ...current, local_training_authorized: event.target.checked } : current)} />Tenant authorizes its consented interactions and approved RAG knowledge for this tenant's local learning</label>
         <label>Local learning authorization reference<input value={localReference} onChange={(event) => setLocalReference(event.target.value)} maxLength={300} placeholder="Tenant consent record or contract reference" /></label>
-        <button className="soft-button" type="button" disabled={busy || !settings} onClick={() => void saveSharedAuthorization()}>Save learning authorization</button>
+        <button className="soft-button" type="button" disabled={busy || !settings} onClick={() => void saveLearningAuthorization()}>Save learning authorization</button>
         <small>Required for tenant-only dataset export and RAG-to-learning. The export stays scoped to this tenant.</small>
-      </div>
-      <div className="learning-authorization">
-        <label><input type="checkbox" checked={settings?.shared_training_authorized ?? false} onChange={(event) => setSettings((current) => current ? { ...current, shared_training_authorized: event.target.checked } : current)} />Tenant authorization for cross-tenant model improvement is on file</label>
-        <label>Authorization reference<input value={reference} onChange={(event) => setReference(event.target.value)} maxLength={300} placeholder="Consent record or contract reference" /></label>
-        <button className="soft-button" type="button" disabled={busy || !settings} onClick={() => void saveSharedAuthorization()}>Save learning authorization</button>
-        <small>{runtime?.shared_training_enabled ? 'Shared training switch is enabled for this deployment.' : 'Shared training is disabled by deployment configuration.'}</small>
       </div>
     </section>
     <section className="panel learning-rag-sources">
@@ -1009,20 +1282,18 @@ function LearningOperations({ tenants }: { tenants: Tenant[] }) {
         const selected = promotions[candidate.id] ?? {
           rag: candidate.rag_consent,
           local: (candidate.local_consent || candidate.rag_training_consent) && tenantLocalLearningAllowed,
-          shared: false,
         };
         return <article className="panel learning-candidate" key={candidate.id}>
           <div className="learning-candidate-head"><div><p className="eyebrow">{candidate.provider} Â· {candidate.model} Â· {candidate.language.toUpperCase()}</p><h2>{candidate.question}</h2></div><span className="status-pill pending">review</span></div>
-          <div className="learning-consent-badges"><span className={(candidate.rag_consent || candidate.rag_training_consent) ? 'consent-on' : 'consent-off'}>{candidate.origin === 'rag_document' ? 'Tenant RAG source authorized' : candidate.rag_consent ? 'Customer opted into knowledge improvement' : 'Knowledge improvement not consented'}</span><span className={(candidate.local_consent || candidate.rag_training_consent) ? 'consent-on' : 'consent-off'}>{candidate.rag_training_consent ? 'Tenant authorized RAG learning' : candidate.local_consent ? 'Customer opted into local learning' : 'Local learning not consented'}</span><span className={candidate.shared_consent ? 'consent-on' : 'consent-off'}>Shared training {candidate.shared_consent ? 'consented' : 'not consented'}</span></div>
+          <div className="learning-consent-badges"><span className={(candidate.rag_consent || candidate.rag_training_consent) ? 'consent-on' : 'consent-off'}>{candidate.origin === 'rag_document' ? 'Tenant RAG source authorized' : candidate.rag_consent ? 'Customer opted into knowledge improvement' : 'Knowledge improvement not consented'}</span><span className={(candidate.local_consent || candidate.rag_training_consent) ? 'consent-on' : 'consent-off'}>{candidate.rag_training_consent ? 'Tenant authorized RAG learning' : candidate.local_consent ? 'Customer opted into local learning' : 'Local learning not consented'}</span></div>
           <label className="learning-answer">Reviewed answer<textarea value={answers[candidate.id] ?? candidate.preferred_answer ?? candidate.generated_answer} onChange={(event) => setAnswers((current) => ({ ...current, [candidate.id]: event.target.value }))} maxLength={8000} rows={4} /></label>
           {candidate.source_refs.length > 0 && <p className="form-footnote">Sources: {candidate.source_refs.map((source) => source.label || source.id).join(', ')}</p>}
           <div className="learning-promotions">
             <label><input type="checkbox" checked={selected.rag} disabled={!candidate.rag_consent} onChange={(event) => setPromotions((current) => ({ ...current, [candidate.id]: { ...selected, rag: event.target.checked } }))} />Add reviewed answer to tenant Qdrant search</label>
             <label><input type="checkbox" checked={selected.local} disabled={!(candidate.local_consent || candidate.rag_training_consent) || !tenantLocalLearningAllowed} onChange={(event) => setPromotions((current) => ({ ...current, [candidate.id]: { ...selected, local: event.target.checked } }))} />Include as this tenant's local fine-tuning example</label>
-            <label><input type="checkbox" checked={selected.shared} disabled={!candidate.shared_consent || !settings?.shared_training_authorized || !runtime?.shared_training_enabled} onChange={(event) => setPromotions((current) => ({ ...current, [candidate.id]: { ...selected, shared: event.target.checked } }))} />Include in the FaroAI shared-model dataset</label>
           </div>
           <p className="learning-expiry">Captured {new Date(candidate.created_at).toLocaleString()} Â· expires {new Date(candidate.expires_at).toLocaleDateString()} if not reviewed Â· Qdrant status: {candidate.rag_status}</p>
-          <div className="learning-actions"><button className="primary-button compact" type="button" disabled={busy || (!selected.rag && !selected.local && !selected.shared)} onClick={() => { setBusy(true); setError(''); void review(candidate, 'approved').finally(() => setBusy(false)); }}>Approve selected use</button><button className="soft-button" type="button" disabled={busy} onClick={() => { setBusy(true); setError(''); void review(candidate, 'rejected').finally(() => setBusy(false)); }}>Reject</button><button className="danger-button" type="button" disabled={busy} onClick={() => void deleteCandidate(candidate)}>Delete</button></div>
+          <div className="learning-actions"><button className="primary-button compact" type="button" disabled={busy || (!selected.rag && !selected.local)} onClick={() => { setBusy(true); setError(''); void review(candidate, 'approved').finally(() => setBusy(false)); }}>Approve selected use</button><button className="soft-button" type="button" disabled={busy} onClick={() => { setBusy(true); setError(''); void review(candidate, 'rejected').finally(() => setBusy(false)); }}>Reject</button><button className="danger-button" type="button" disabled={busy} onClick={() => void deleteCandidate(candidate)}>Delete</button></div>
         </article>;
       })}
     </section>

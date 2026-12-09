@@ -18,7 +18,7 @@ type PurchaseOrderDisplay = {
   line_count: number; total_quantity: number | null; total_amount: number | null; lines: PurchaseOrderLine[];
   filtered?: boolean; filter_label?: string;
 };
-type Message = { role: 'user' | 'assistant'; text: string; purchaseOrders?: PurchaseOrderDisplay[]; sourcePurchaseOrders?: PurchaseOrderDisplay[]; language?: 'th' | 'en'; historyAfter?: ModelMessage[]; artifactId?: string; artifactFormat?: string; artifactLabel?: string; baseSkillId?: string };
+type Message = { role: 'user' | 'assistant'; text: string; promptSuggestions?: string[]; purchaseOrders?: PurchaseOrderDisplay[]; sourcePurchaseOrders?: PurchaseOrderDisplay[]; language?: 'th' | 'en'; historyAfter?: ModelMessage[]; artifactId?: string; artifactFormat?: string; artifactLabel?: string; baseSkillId?: string };
 type ArtifactSnapshot = { id: string; orders: PurchaseOrderDisplay[]; format: DocumentFormat; title: string;
   orientation?: 'portrait' | 'landscape'; layout: DocumentLayout; image?: DocumentImage; version: number };
 type PendingConfirmation = { draft_id: string; kind: 'create_purchase_order' | 'receive_inventory' | 'create_voucher_type' | 'create_supplier' | 'create_location' | 'activate_supplier'; preview: Record<string, unknown>; expires_in_seconds: number };
@@ -483,6 +483,10 @@ export default function ProcurementAssistant({ initialPrompt, documentJobId, onC
         && ['create_supplier', 'create_location', 'create_voucher_type'].includes(nextPending.kind));
       setModelHistory(result.data.history ?? []);
       const returnedOrders = Array.isArray(result.data.purchase_orders) ? result.data.purchase_orders : [];
+      // A successful GIS query with zero rows is a real empty result, not an
+      // intent-matching problem. Keep it explicit instead of replacing it with
+      // unrelated suggested prompts.
+      const promptSuggestions: string[] = [];
       const purchaseOrders = returnedOrders.length
         ? returnedOrders
         : displayedOrders?.length && isPoContextFollowUp(normalized) ? displayedOrders : [];
@@ -490,7 +494,7 @@ export default function ProcurementAssistant({ initialPrompt, documentJobId, onC
       // switch this result to a table with the view toggle.
       if (returnedOrders.length) setPurchaseOrderView('cards');
       setMessages((current) => [...current, {
-        role: 'assistant', text: result.data!.answer, purchaseOrders,
+        role: 'assistant', text: result.data!.answer, promptSuggestions, purchaseOrders,
         sourcePurchaseOrders: returnedOrders.length ? undefined : latestPoMessage?.sourcePurchaseOrders ?? displayedOrders,
         language: responseLanguage,
         historyAfter: result.data!.history ?? historyForRequest,
@@ -600,7 +604,12 @@ export default function ProcurementAssistant({ initialPrompt, documentJobId, onC
             <PurchaseOrderResults orders={message.purchaseOrders} language={message.language ?? 'en'} view={purchaseOrderView} onViewChange={setPurchaseOrderView}
               onDisplayedChange={(orders) => { visibleOrdersByMessage.current.set(index, orders); }} />
           </>
-          : <p>{editingMessageIndex === index ? 'Editing this prompt below.' : message.text}</p>}
+          : <><p>{editingMessageIndex === index ? 'Editing this prompt below.' : message.text}</p>
+            {message.promptSuggestions && message.promptSuggestions.length > 0 && <section className="prompt-suggestions" aria-label="Suggested purchase-order prompts">
+              <p>Did you mean?</p><div>{message.promptSuggestions.map((suggestion) => <button key={suggestion} type="button" disabled={busy}
+                onClick={() => void send(suggestion)}>{suggestion}</button>)}</div>
+            </section>}
+          </>}
       </article>)}
       {busy && <p className="shopping-loading" role="status"><LoaderCircle className="spin" size={16} /> Checking GIS and preparing the next step…</p>}
       {pending && <div className="procurement-preview">

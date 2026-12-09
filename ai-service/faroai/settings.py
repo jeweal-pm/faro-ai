@@ -12,6 +12,7 @@ class Settings:
     qdrant_url: str = os.environ.get("QDRANT_URL", "http://qdrant:6333")
     qdrant_api_key: str = os.environ["QDRANT_API_KEY"]
     internal_secret: str = os.environ.get("FAROAI_INTERNAL_SECRET", "")
+    gateway_internal_url: str = os.environ.get("FAROAI_GATEWAY_INTERNAL_URL", "http://api:3000").rstrip("/")
     gis_mcp_context_secret: str = os.environ.get("FAROAI_GIS_MCP_CONTEXT_SECRET", "")
     embedding_model: str = os.environ.get("EMBEDDING_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
     embedding_dimension: int = int(os.environ.get("EMBEDDING_DIMENSION", "384"))
@@ -28,7 +29,9 @@ class Settings:
     deployment_mode: str = os.environ.get("FAROAI_DEPLOYMENT_MODE", "hosted")
     tenant_mode: str = os.environ.get("FAROAI_TENANT_MODE", "multi")
     single_tenant_id: str = os.environ.get("FAROAI_SINGLE_TENANT_ID", "")
-    shared_training_enabled: bool = os.environ.get("FAROAI_SHARED_TRAINING_ENABLED", "false").lower() == "true"
+    # Cross-tenant learning is prohibited by ADR-0066. Keep this hard-disabled
+    # even if a legacy deployment still provides FAROAI_SHARED_TRAINING_ENABLED.
+    shared_training_enabled: bool = False
     learning_policy_version: int = int(os.environ.get("FAROAI_LEARNING_POLICY_VERSION", "1"))
     local_llm_enabled: bool = os.environ.get("FAROAI_LOCAL_LLM_ENABLED", "false").lower() == "true"
     mcp_connections: dict[str, dict[str, str]] = field(

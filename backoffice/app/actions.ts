@@ -9,9 +9,23 @@ import { isDocumentRevisionHint, type DocumentFormat, type DocumentImage, type D
 
 export type DiscoveryResult = {
   answer: string;
+  promptSuggestions: string[];
   products: Array<{ id?: string; name?: string; sku?: string; productType?: string | null; price?: number | null; currency?: string | null; availability?: string | null; summary?: string | null; image?: string | null; url?: string | null }>;
   sources: Array<{ label?: string; kind?: string }>;
   search?: { resultCount?: number };
+  salesReport?: { report_type: string; data: Record<string, unknown>[]; summary?: unknown; totals?: unknown; filters?: Record<string, unknown>; pagination?: Record<string, unknown> };
+  purchaseOrders?: {
+    total: number; offset: number; limit: number; statusFilter: number | null;
+    rows: Array<{
+      po_no: string; supplier_name: string | null; location_name: string | null;
+      transaction_date: string | null; delivery_date: string | null;
+      status: { code: number | null; name: string | null }; line_count: number;
+      total_amount: number | null; currency: string | null;
+      lines: Array<{ name: string | null; sku: string | null; ordered_quantity: number | null; unit_price: number | null; line_total: number | null }>;
+    }>;
+  };
+  outstandingPurchaseOrders?: { total: number; rows: Array<{ po_no: string; supplier_name: string; location_name: string; transaction_date: string; delivery_date: string; outstanding_quantity: number | null; outstanding_amount: number | null; line_count: number; status: string }> };
+  exchangeTransactions?: { filters: Record<string, unknown>; pagination: Record<string, number | boolean>; rows: Array<Record<string, string | number | null>> };
   learningCandidateRecorded?: boolean;
 };
 
@@ -116,12 +130,13 @@ export async function gisPromptRequest<T>(tenantId: string, path: string, body: 
 
 export type CustomerBirthdayLookup = {
   customers: Array<{
-    name: string; date_of_birth: { day?: number; month?: number; year?: number } | null; age: number | null;
+    name: string; date_of_birth: { day?: number; month?: number; year?: number } | null;
+    next_birthday?: string | null; age: number | null;
     email: string | null; phone: string | null;
     address: { address: string | null; city: string | null; state: string | null; zipcode: string | null; country: string | null } | null;
   }>;
   total: number; limit: number; offset: number; has_more: boolean;
-  filters: Record<string, string | number>;
+  filters: Record<string, string | number | boolean>;
 };
 
 export async function requestCustomerBirthdayLookup(tenantId: string, message: string): Promise<PromptApiResult<CustomerBirthdayLookup>> {
@@ -190,6 +205,137 @@ function publicProducts(value: unknown): DiscoveryResult['products'] {
   return products;
 }
 
+function publicSalesReport(value: unknown): DiscoveryResult['salesReport'] {
+  const allowed = new Set(['sales_by_sku', 'sales_by_metal', 'sales_by_metal_and_stone', 'sales_by_stone', 'sales_by_size',
+    'sales_by_collection', 'sales_by_style', 'sales_by_salesperson', 'sales_by_item', 'sales_by_stock_aging']);
+  if (typeof value !== 'object' || value === null) return undefined;
+  const report = value as Record<string, unknown>;
+  if (typeof report.report_type !== 'string' || !allowed.has(report.report_type) || !Array.isArray(report.data)) return undefined;
+  const safeRows = report.data.slice(0, 100).filter((row): row is Record<string, unknown> =>
+    typeof row === 'object' && row !== null && !Array.isArray(row)).map((row) => {
+      const output: Record<string, unknown> = {};
+      for (const [key, item] of Object.entries(row).slice(0, 40)) {
+        if (typeof key !== 'string' || key.length > 80) continue;
+        if (item === null || typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean')
+          output[key] = typeof item === 'string' ? item.slice(0, 500) : item;
+        else if (Array.isArray(item)) output[key] = item.slice(0, 30);
+        else if (typeof item === 'object') output[key] = JSON.stringify(item).slice(0, 1000);
+      }
+      return output;
+    });
+  return {
+    report_type: report.report_type,
+    data: safeRows,
+    summary: report.summary,
+    totals: report.totals,
+    filters: typeof report.filters === 'object' && report.filters !== null ? report.filters as Record<string, unknown> : undefined,
+    pagination: typeof report.pagination === 'object' && report.pagination !== null ? report.pagination as Record<string, unknown> : undefined,
+  };
+}
+
+function publicPromptSuggestions(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const suggestions: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const suggestion = item.replace(/[\u0000-\u001F\u007F-\u009F]/g, '').trim();
+    if (!suggestion || suggestion.length > 120 || seen.has(suggestion)) continue;
+    seen.add(suggestion);
+    suggestions.push(suggestion);
+    if (suggestions.length === 4) break;
+  }
+  return suggestions;
+}
+
+function publicOutstandingPurchaseOrders(value: unknown): DiscoveryResult['outstandingPurchaseOrders'] {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const record = value as Record<string, unknown>;
+  if (!Array.isArray(record.rows)) return undefined;
+  const rows = record.rows.slice(0, 100).filter((row): row is Record<string, unknown> =>
+    typeof row === 'object' && row !== null && !Array.isArray(row)).map((row) => ({
+      po_no: typeof row.po_no === 'string' ? row.po_no.slice(0, 80) : '',
+      supplier_name: typeof row.supplier_name === 'string' ? row.supplier_name.slice(0, 120) : '',
+      location_name: typeof row.location_name === 'string' ? row.location_name.slice(0, 120) : '',
+      transaction_date: typeof row.transaction_date === 'string' ? row.transaction_date.slice(0, 40) : '',
+      delivery_date: typeof row.delivery_date === 'string' ? row.delivery_date.slice(0, 40) : '',
+      outstanding_quantity: typeof row.outstanding_quantity === 'number' && Number.isFinite(row.outstanding_quantity) ? row.outstanding_quantity : null,
+      outstanding_amount: typeof row.outstanding_amount === 'number' && Number.isFinite(row.outstanding_amount) ? row.outstanding_amount : null,
+      line_count: typeof row.line_count === 'number' && Number.isInteger(row.line_count) ? Math.max(0, row.line_count) : 0,
+      status: typeof row.status === 'string' ? row.status.slice(0, 60) : '',
+    }));
+  return { total: typeof record.total === 'number' && Number.isInteger(record.total) ? Math.max(0, record.total) : rows.length, rows };
+}
+
+function publicPurchaseOrders(value: unknown): DiscoveryResult['purchaseOrders'] {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const record = value as Record<string, unknown>;
+  if (!Array.isArray(record.rows)) return undefined;
+  const rows = record.rows.slice(0, 20).filter((row): row is Record<string, unknown> =>
+    typeof row === 'object' && row !== null && !Array.isArray(row)).map((row) => {
+    const rawStatus = typeof row.status === 'object' && row.status !== null
+      ? row.status as Record<string, unknown> : {};
+    const lines = Array.isArray(row.lines) ? row.lines.slice(0, 100).filter((line): line is Record<string, unknown> =>
+      typeof line === 'object' && line !== null && !Array.isArray(line)).map((line) => ({
+      name: typeof line.name === 'string' ? line.name.slice(0, 200) : null,
+      sku: typeof line.SKU === 'string' ? line.SKU.slice(0, 100) : null,
+      ordered_quantity: typeof line.ordered_quantity === 'number' && Number.isFinite(line.ordered_quantity) ? line.ordered_quantity : null,
+      unit_price: typeof line.unit_price === 'number' && Number.isFinite(line.unit_price) ? line.unit_price : null,
+      line_total: typeof line.line_total === 'number' && Number.isFinite(line.line_total) ? line.line_total : null,
+    })) : [];
+    return {
+      po_no: typeof row.po_no === 'string' ? row.po_no.slice(0, 80) : '',
+      supplier_name: typeof row.supplier_name === 'string' ? row.supplier_name.slice(0, 160) : null,
+      location_name: typeof row.location_name === 'string' ? row.location_name.slice(0, 160) : null,
+      transaction_date: typeof row.transaction_date === 'string' ? row.transaction_date.slice(0, 40) : null,
+      delivery_date: typeof row.delivery_date === 'string' ? row.delivery_date.slice(0, 40) : null,
+      status: {
+        code: typeof rawStatus.code === 'number' && Number.isInteger(rawStatus.code) ? rawStatus.code : null,
+        name: typeof rawStatus.name === 'string' ? rawStatus.name.slice(0, 60) : null,
+      },
+      line_count: typeof row.line_count === 'number' && Number.isInteger(row.line_count) ? Math.max(0, row.line_count) : lines.length,
+      total_amount: typeof row.total_amount === 'number' && Number.isFinite(row.total_amount) ? row.total_amount : null,
+      currency: typeof row.currency === 'string' ? row.currency.slice(0, 12) : null,
+      lines,
+    };
+  });
+  return {
+    total: typeof record.total === 'number' && Number.isInteger(record.total) ? Math.max(0, record.total) : rows.length,
+    offset: typeof record.offset === 'number' && Number.isInteger(record.offset) ? Math.max(0, record.offset) : 0,
+    limit: typeof record.limit === 'number' && Number.isInteger(record.limit) ? Math.min(20, Math.max(1, record.limit)) : 20,
+    statusFilter: typeof record.status_filter === 'number' && Number.isInteger(record.status_filter) ? record.status_filter : null,
+    rows,
+  };
+}
+
+function publicExchangeTransactions(value: unknown): DiscoveryResult['exchangeTransactions'] {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const record = value as Record<string, unknown>;
+  if (record.transaction_type !== 'exchange_order' || !Array.isArray(record.transactions)) return undefined;
+  const allowed = new Set(['transaction_number', 'date', 'sku', 'stock_id', 'metal', 'stones', 'size', 'quantity', 'unit_price', 'line_amount', 'location', 'customer', 'cashier']);
+  const rows = record.transactions.slice(0, 100).filter((row): row is Record<string, unknown> =>
+    typeof row === 'object' && row !== null && !Array.isArray(row)).map((row) => {
+    const safe: Record<string, string | number | null> = {};
+    for (const [key, item] of Object.entries(row)) {
+      if (!allowed.has(key)) continue;
+      if (item === null || typeof item === 'number' || typeof item === 'string') safe[key] = typeof item === 'string' ? item.slice(0, 200) : item;
+    }
+    return safe;
+  });
+  const rawPagination = typeof record.pagination === 'object' && record.pagination !== null
+    ? record.pagination as Record<string, unknown> : {};
+  const pagination: Record<string, number | boolean> = {};
+  for (const key of ['page', 'limit', 'total_transactions', 'page_transactions', 'page_lines', 'total_pages', 'has_next', 'has_prev']) {
+    const item = rawPagination[key];
+    if (typeof item === 'boolean' || (typeof item === 'number' && Number.isFinite(item))) pagination[key] = item;
+  }
+  return {
+    filters: typeof record.filters === 'object' && record.filters !== null ? record.filters as Record<string, unknown> : {},
+    pagination,
+    rows,
+  };
+}
+
 export async function askFaro(input: {
   message: string;
   consented: boolean;
@@ -208,9 +354,7 @@ export async function askFaro(input: {
   if (!context) return { ok: false, message: 'Sign in to your tenant before searching.' };
   const localTrainingConsent = input.trainingLocalConsented
     && process.env.FAROAI_LOCAL_LLM_ENABLED === 'true';
-  const sharedTrainingConsent = input.trainingSharedConsented
-    && process.env.FAROAI_DEPLOYMENT_MODE !== 'self_hosted'
-    && process.env.FAROAI_SHARED_TRAINING_ENABLED === 'true';
+  const sharedTrainingConsent = false;
 
   try {
     const response = await fetch(new URL('/v1/chat', context.apiBase), {
@@ -239,7 +383,12 @@ export async function askFaro(input: {
       ok: true,
       data: {
         answer: typeof record.answer === 'string' ? record.answer : 'No verified answer was returned.',
+        promptSuggestions: publicPromptSuggestions(record.prompt_suggestions),
         products: publicProducts(record.products),
+        purchaseOrders: publicPurchaseOrders(record.purchase_orders),
+        outstandingPurchaseOrders: publicOutstandingPurchaseOrders(record.outstanding_purchase_orders),
+        salesReport: publicSalesReport(record.sales_report),
+        exchangeTransactions: publicExchangeTransactions(record.exchange_transactions),
         sources: Array.isArray(record.sources) ? record.sources as DiscoveryResult['sources'] : [],
         search: typeof record.search === 'object' && record.search !== null ? record.search as DiscoveryResult['search'] : undefined,
         learningCandidateRecorded: record.learning_candidate_recorded === true,

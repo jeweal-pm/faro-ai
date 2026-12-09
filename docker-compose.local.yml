@@ -2,6 +2,8 @@ services:
   api:
     cpus: "0.20"
     mem_limit: 320m
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./gateway/dist:/app/dist:ro
     environment:
@@ -10,6 +12,8 @@ services:
   ai-service:
     cpus: "0.40"
     mem_limit: 832m
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       MCP_ALLOWED_HOSTS: "${MCP_ALLOWED_HOSTS:-},host.docker.internal"
       MCP_ALLOW_DOCKER_HOST_HTTP: "true"
@@ -23,8 +27,13 @@ services:
   worker:
     cpus: "0.30"
     mem_limit: 704m
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./ai-service/faroai:/app/faroai:ro
+    environment:
+      MCP_ALLOWED_HOSTS: "${MCP_ALLOWED_HOSTS:-},host.docker.internal"
+      MCP_ALLOW_DOCKER_HOST_HTTP: "true"
   postgres:
     cpus: "0.20"
     mem_limit: 320m

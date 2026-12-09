@@ -1,0 +1,74 @@
+# Short-form read prompts
+
+- **Status:** Initial implementation
+- **Date:** 2026-11-18
+- **Related ADR:** [ADR-0065](../adr/0065-safe-short-form-read-prompts.md)
+- **Related follow-up design:** [Module capability descriptors](module-capability-descriptors-and-intent-mapping.md#54-post-answer-related-follow-up-prompts)
+- **Prompt catalog:** [300 tested patterns](../../example-prompt/short-form-prompt-patterns.md)
+- **GIS MCP audit:** [timestamped tool/schema review](../../chat_log/team_agent_qa/2026-11-18-1626-gis-mcp-short-prompt-audit.md)
+
+## Goal
+
+Let users ask common read-only GIS questions in two to five whitespace-separated words, while retaining tenant isolation, explicit tool permissions, verified GIS values, and existing mutation safeguards.
+
+## Current short-form support
+
+| Domain | Example | Route | Behavior and limits |
+|---|---|---|---|
+| PO list | `po`, `recent po`, `Ham po` | `search_purchase_orders` (supplier is resolved from GIS when named) | First page is bounded. Includes the supported GIS status filters. A supplier string is never treated as an ID. |
+| Approved PO list | `approve po`, `approved po`, `po approved` | `search_purchase_orders` with GIS status `3` | The exact bare phrase `approve po` is a read-only request to list already-approved POs, not an instruction to approve anything. If a PO number/name follows (`approve po PO-21`), stop and ask whether the user wants to view it or approve it in GIS. FaroAI never changes PO approval status. |
+| PO outstanding | `outstanding`, `out stand`, `po outstanding`, `po out stand`, `Ham po outstanding` | `search_outstanding_purchase_orders` | A clear standalone `outstanding` alias means the GIS Purchase → PO Outstanding view. It routes directly and shows the returned PO rows in the PO table; it must not be replaced by suggestions. The GIS meaning is approved PO records with approved quantity still available to receive. This is read-only; it is not pending approval and does not receive inventory. Supplier names/codes must resolve uniquely within the signed-in GIS organization; ambiguous or missing names never broaden the search. |
+| PO status | `Ham pending po`, `approved Ham po`, `po completed` | `search_purchase_orders` | Uses the known statuses: pending approval, approved, completed, cancelled. |
+| Product price | `Bouquet White Gold price`, `price of Bouquet White Gold` | `search_products` | Shows GIS catalog price when returned and unambiguous; no price is invented. Product tool returns at most 10 matches. |
+| Customer birthday | `birthday`, `birthdays`, `upcoming birthdays`, `Born birthday`, `birthday February`, `born September` | `search_customers` | Bare `birthday(s)`, `customer birthdays`, or `upcoming birthdays` means upcoming customer birthdays, starting today and ordered by the next occurrence through a bounded 366-day window. The result shows the next birthday date. A named month such as `birthday February` remains an exact recurring-month filter. Tenant-scoped and read-only; the PII-bearing tool must be allowed for that tenant. Customer details are not sent to Jev/model providers. |
+| Sales reports | `sales sku`, `metal and stone sales`, `stock aging report` | `get_sales_report` | One of ten existing report families; defaults and time range follow the sales-report specification. Requires the tenant tool allow-list and `gis:sales_reports:read`. |
+
+`Born` is a name in `Born birthday` and a supplier query in `Born po`; the explicit module token determines the module. For `Born po`, FaroAI searches tenant GIS suppliers first, then searches POs only with one unique GIS-returned supplier ID. Zero or ambiguous supplier matches stop safely and ask for a fuller name/code. Jev is not used to guess the module or supplier identity. No matching PO is a normal empty result.
+
+## Audited GIS MCP read modules
+
+| Existing read capability | MCP tool(s) | Short-form status |
+|---|---|---|
+| Catalog products and price | `search_products`, `preview_product` | Product name/SKU and price lookup supported by `search_products`. `preview_product` is an exact detail follow-up, not a broad price-search substitute. |
+| Physical inventory stock | `get_inventory_stock` | Read tool exists. Add compact `stock {SKU}` forms after defining the desired location/default and display contract; do not confuse physical stock with catalog availability. |
+| Purchase orders | `search_purchase_orders`, `get_purchase_order` | Basic list/status and exact detail supported. `search_po_products` is PO-line catalog discovery, not PO listing. |
+| Suppliers | `search_suppliers`, `get_supplier` | Can support name/code/contact lookups; preserve inactive status and ambiguity handling. |
+| Customer birthday/name | `search_customers` | Supported by the dedicated PII-safe path; no model provider receives returned records. |
+| Locations/zones | `search_locations`, `get_location`, `list_location_zones` | Read tools exist. Support short forms only when a location or explicit zone intent is clear. |
+| Product masters | `get_product_master_data` | Read tool exists for item, collection, style, category, metal, color, size, stone, stone group, shape, cut, clarity, stone color/size, setting type, location, tax, supplier and purchase voucher. Do not interpret generic words as a master lookup when they could refer to products or reports. |
+| Sales analytics | `get_sales_report` | Ten report menus supported: SKU, Metal, Metal & Stone, Stone, Size, Collection, Style, Salesperson, Item, Stock Aging. Tenant-level authorization only; GIS per-user `Analytical_reports` role is not currently enforced by the MCP service identity. |
+| Job status | `get_mcp_bulk_job_status` | Supports only a known job ID; it is not a general status query. |
+| Backend health | `get_backend_status` | Tenant-free service health only; not business data. |
+
+### Backend modules without matching read MCP tools
+
+- The GIS Purchase → PO Outstanding endpoint defines the read contract: PO status 3 (approved) with approved remaining quantity >= 1. `search_outstanding_purchase_orders` exposes this through the tenant-scoped MCP path; `po outstanding` and `po out stand` route directly to it and never map to pending approval.
+- PU outstanding, credit-note details, quotations, parked-cart listing, customer purchase history, partial payments, and several stock/inventory reports lack matching read MCP tools.
+- No PO approval tool exists. PO approval remains a GIS workflow. The exact bare shortcut `approve po` lists records already in approved status; a target-bearing form such as `approve po PO-21` asks whether the user wants to view the PO or approve it in GIS. It never auto-approves or changes status.
+- Explicit PO-approval prompts are rejected before Jev/model selection and direct the user to GIS. Outstanding search is a separate read-only intent and cannot approve a PO or receive inventory.
+- Parked-order recall is not a read operation and must not be selected by `park` or `parked` shortcuts.
+
+## Normalization rules
+
+1. Collapse repeated whitespace and recognize a bounded list of exact compact grammars; preserve the product, supplier, customer, or location words as a search query.
+2. Apply aliases such as `pending po` → pending-approval PO search, `Ham po` → PO search for supplier Ham, `Born birthday` → birthday lookup for customer Born, and `price of {product}` → catalog price search.
+3. The bare one-word alias `po` is accepted separately as a bounded recent-PO query. It is excluded from the 300 two-to-five-word examples because it has one whitespace-delimited word.
+4. Do not remove negative filters, guess IDs, infer missing GIS values, or change the active tenant. If supplier/location names resolve to zero or multiple GIS records, report/ask rather than broaden the search.
+5. When a word could be either a name or an intent keyword, an explicit module token controls the route: `born po` is a PO lookup for supplier query `born`; `born birthday` is a customer birthday lookup for customer name Born. Resolve supplier identity only from that tenant's GIS results and stop before PO search unless exactly one identity matches.
+6. Reject short mutation intent from shortcut handling. Use the existing explicit workflow where available and retain its confirmation gates.
+7. Unsupported concepts such as credit note, quotation, parked cart, and PU outstanding must not fall through as if a different module answered them. `outstanding` and `po outstanding` are supported only by the dedicated GIS tool that applies the approved-with-remaining-quantity filter.
+8. Resolve clear short module aliases before generating suggestions. `outstanding` must fetch and display PO Outstanding rows; bare `birthdays` must fetch the upcoming birthday list. “Did you mean?” is reserved for genuinely unknown or ambiguous prompts and must not replace a recognized module query or an ordinary empty result.
+
+Short-form normalization does not imply that every request skips Jev. Exact product-price lookup and compact PO module/name aliases can take a deterministic route when exactly one tenant GIS source has the required approved tools. General natural-language procurement continues through the existing Jev model/skill planning path. The deterministic PO supplier shortcut is limited to a supplier-master lookup followed by a supplier-ID-bound PO lookup.
+
+### Follow-up prompt compatibility
+
+Post-answer cards must target a prompt shape already supported by the short-form parser or an explicitly supported natural-language intent. Do not add a card merely because an MCP tool exists: the FaroAI route, tenant grant, GIS actor permission, result contract, and table/card rendering must also exist. A displayed-result count must say it refers to the displayed rows; a request for all matching records must use a supported total/count capability or must not be suggested. Follow-up cards are read-only and are submitted as fresh requests; short-form patterns do not inherit authorization from the request that produced the cards. The follow-up card catalog is separate from the 300 short-form recognition examples and is not counted as a prompt pattern.
+
+## Test and rollout boundary
+
+- `ai-service/tests/test_short_prompt_patterns.py` checks all 300 entries for 2–5 words and expected deterministic parser/report routing, plus write-intent rejection and name collision cases.
+- The pattern test validates prompt recognition, not whether tenant data contains a matching record.
+- Before production enablement, run read-only live smoke calls for each available GIS tool with a valid signed tenant context and allowed tool. Do not run all 300 prompts against live GIS: that duplicates reads without increasing parser coverage.
+- A parser/route test confirms outstanding aliases select the dedicated MCP tool and cannot fall through to product discovery. Live GIS availability still depends on the tenant allowing the tool and the signed GIS actor having Inventory View permission.
+- `search_customers` must remain explicitly allowed per tenant because it returns personal data. Sales-report permission caveat remains open.

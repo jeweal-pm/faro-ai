@@ -149,6 +149,41 @@ class CustomerBirthdayParserTests(unittest.TestCase):
                 birthday_app._parse_customer_birthday_prompt(prompt)
             self.assertEqual(caught.exception.detail, "birthday_range_not_supported_yet")
 
+    def test_bare_birthday_prompts_mean_upcoming_birthdays_not_an_unsupported_filter(self):
+        prompts = (
+            "birthday",
+            "birthdays",
+            "customer birthday",
+            "upcoming birthdays",
+            "Show customers with upcoming birthdays",
+            "birthdays from this month onward",
+            "วันเกิด",
+            "วันเกิดลูกค้า",
+            "วันเกิดที่กำลังจะมาถึง",
+            "วันเกิดลูกค้าที่กำลังจะมาถึง",
+            "วันเกิดลูกค้าตั้งแต่เดือนนี้",
+            "วันเกิดของลูกค้าตั้งแต่เดือนนี้เป็นต้นไป",
+            "ลูกค้าที่มีวันเกิดตั้งแต่เดือนนี้",
+        )
+        for prompt in prompts:
+            with self.subTest(prompt=prompt):
+                parsed = birthday_app._parse_customer_birthday_prompt(prompt)
+                self.assertTrue(parsed["upcoming"])
+                self.assertEqual(parsed["horizon_days"], 366)
+                self.assertRegex(parsed["as_of"], r"^\d{4}-\d{2}-\d{2}$")
+                self.assertNotIn("birthday_month", parsed)
+
+    def test_named_month_remains_an_exact_recurring_month_filter(self):
+        parsed = birthday_app._parse_customer_birthday_prompt("Show customers born in February")
+        self.assertEqual(parsed["birthday_month"], 2)
+        self.assertNotIn("upcoming", parsed)
+
+    def test_explicit_month_wins_over_upcoming_modifier(self):
+        parsed = birthday_app._parse_customer_birthday_prompt("Show upcoming birthdays in February")
+        self.assertEqual(parsed["birthday_month"], 2)
+        self.assertNotIn("upcoming", parsed)
+        self.assertNotIn("as_of", parsed)
+
     @patch.object(birthday_app, "call_approved_mcp_tool")
     @patch.object(birthday_app, "list_approved_mcp_tool_specs", return_value=[{"name": "search_customers"}])
     def test_zero_matches_are_successful_empty_results(self, _list_specs, call_tool):

@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="แผนออกแบบระบบตีความ prompt และ route ไปยัง business module ทุกส่วนของ FaroAI อย่างยืดหยุ่น ปลอดภัย และตรวจสอบได้">
+  <title>แผนระบบตีความ Prompt ทุก Module | FaroAI</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #182b42;
+      --muted: #5f7187;
+      --line: #dce5ef;
+      --paper: #fff;
+      --wash: #f4f8fc;
+      --blue: #4469d8;
+      --teal: #1faeaa;
+      --gold: #c18b33;
+      --rose: #bd5867;
+      --shadow: 0 14px 40px rgba(24, 43, 66, .08);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: linear-gradient(145deg, #f4f6ff 0%, #eefafa 44%, #fbfcff 100%);
+      color: var(--ink);
+      font: 17px/1.7 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    a { color: #3158bd; text-decoration-thickness: 1px; text-underline-offset: 3px; }
+    .shell { width: min(1180px, calc(100% - 36px)); margin: 38px auto 72px; }
+    .hero, section, .footer { background: var(--paper); border: 1px solid var(--line); border-radius: 22px; box-shadow: var(--shadow); }
+    .hero { padding: clamp(28px, 5vw, 58px); overflow: hidden; position: relative; }
+    .hero::after { content: ""; position: absolute; width: 270px; height: 270px; right: -95px; top: -105px; border-radius: 50%; background: radial-gradient(circle, rgba(31,174,170,.18), rgba(68,105,216,.04) 68%, transparent 70%); }
+    .eyebrow { color: var(--teal); font-size: .78rem; font-weight: 800; letter-spacing: .14em; text-transform: uppercase; }
+    h1 { max-width: 850px; margin: 12px 0 14px; font-size: clamp(2rem, 5vw, 3.45rem); line-height: 1.14; letter-spacing: -.035em; }
+    h2 { margin: 0 0 18px; font-size: clamp(1.45rem, 3vw, 2rem); line-height: 1.25; }
+    h3 { margin: 0 0 8px; font-size: 1.1rem; line-height: 1.35; }
+    p { margin: 0 0 13px; }
+    .lede { max-width: 850px; color: var(--muted); font-size: 1.12rem; }
+    .meta { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 24px; }
+    .pill { display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 999px; padding: 5px 12px; color: #41566f; background: #fbfdff; font-size: .84rem; font-weight: 650; }
+    .pill.status { color: #8a5b16; background: #fff8e9; border-color: #f1dfb8; }
+    nav { display: flex; flex-wrap: wrap; gap: 8px; margin: 22px 0 28px; }
+    nav a { display: inline-block; padding: 8px 13px; border-radius: 999px; background: rgba(255,255,255,.85); border: 1px solid var(--line); font-size: .9rem; text-decoration: none; }
+    section { margin-top: 18px; padding: clamp(23px, 4vw, 38px); scroll-margin-top: 20px; }
+    .section-intro { max-width: 880px; color: var(--muted); margin-bottom: 22px; }
+    .callout { padding: 18px 20px; border-left: 4px solid var(--teal); background: #f0fbfa; border-radius: 0 14px 14px 0; }
+    .callout.warning { border-color: var(--gold); background: #fffaf0; }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .card { border: 1px solid var(--line); border-radius: 16px; padding: 19px; background: linear-gradient(180deg, #fff, #fbfdff); }
+    .card p:last-child, .card ul:last-child { margin-bottom: 0; }
+    .card ul { margin: 8px 0 0; padding-left: 21px; }
+    .flow { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; counter-reset: step; }
+    .step { position: relative; min-height: 145px; padding: 17px; border-radius: 15px; border: 1px solid var(--line); background: var(--wash); }
+    .step::before { counter-increment: step; content: counter(step, decimal-leading-zero); display: inline-grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; color: #fff; background: linear-gradient(135deg, var(--blue), var(--teal)); font-size: .78rem; font-weight: 800; margin-bottom: 11px; }
+    .step p { color: var(--muted); font-size: .92rem; }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 15px; }
+    table { width: 100%; border-collapse: collapse; min-width: 760px; }
+    th, td { text-align: left; vertical-align: top; padding: 13px 15px; border-bottom: 1px solid var(--line); }
+    th { color: #37506d; background: #f2f6fb; font-size: .86rem; letter-spacing: .02em; }
+    tr:last-child td { border-bottom: 0; }
+    td { font-size: .94rem; }
+    code { border-radius: 5px; padding: 2px 5px; background: #f1f4f8; color: #283d58; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .9em; }
+    .tag { display: inline-block; border-radius: 999px; padding: 2px 9px; background: #eef4ff; color: #3b5cac; font-size: .78rem; font-weight: 750; white-space: nowrap; }
+    .requirements { display: grid; gap: 10px; }
+    .req { display: grid; grid-template-columns: 88px 1fr; gap: 12px; padding: 14px 16px; background: #fbfdff; border: 1px solid var(--line); border-radius: 13px; }
+    .req strong { color: var(--blue); font-size: .84rem; }
+    .phase { display: grid; grid-template-columns: 125px 1fr; gap: 18px; padding: 19px 0; border-bottom: 1px solid var(--line); }
+    .phase:last-child { border-bottom: 0; padding-bottom: 0; }
+    .phase-no { color: var(--teal); font-size: .9rem; font-weight: 850; }
+    .phase ul { margin: 7px 0 0; padding-left: 22px; }
+    .refs { display: flex; flex-wrap: wrap; gap: 10px; }
+    .refs a { padding: 10px 13px; border: 1px solid var(--line); border-radius: 12px; background: #fbfdff; }
+    .footer { margin-top: 18px; padding: 24px 28px; color: var(--muted); font-size: .9rem; }
+    @media (max-width: 850px) {
+      .grid.three { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .flow { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 600px) {
+      body { font-size: 16px; }
+      .shell { width: min(100% - 20px, 1180px); margin-top: 12px; }
+      .hero, section { border-radius: 16px; }
+      .grid, .grid.three, .flow { grid-template-columns: 1fr; }
+      .step { min-height: auto; }
+      .phase, .req { grid-template-columns: 1fr; gap: 4px; }
+      nav { gap: 6px; }
+      nav a { font-size: .82rem; }
+    }
+    @media print {
+      body { background: #fff; font-size: 12pt; }
+      .shell { width: 100%; margin: 0; }
+      .hero, section, .footer { box-shadow: none; break-inside: avoid; }
+      nav { display: none; }
+      a { color: inherit; }
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="hero">
+      <div class="eyebrow">FaroAI · Architecture plan</div>
+      <h1>แผนระบบตีความ Prompt และเลือกทุก Module</h1>
+      <p class="lede">ออกแบบให้ผู้ใช้พิมพ์ได้เป็นธรรมชาติ ระบบจับความหมายและส่งคำขอไปยัง module ที่ถูกต้อง โดยไม่ต้องสะสม prompt ตัวอย่างทุกประโยค และยังคงตรวจสิทธิ์กับข้อมูลจาก GIS ก่อนแสดงผล</p>
+      <div class="meta">
+        <span class="pill">วันที่ 4 ธันวาคม 2026</span>
+        <span class="pill status">เอกสารวางแผน · ยังไม่ใช่ข้อกำหนดที่ implement แล้ว</span>
+        <span class="pill">ขอบเขต: ทุก business module</span>
+      </div>
+    </header>
+
+    <nav aria-label="สารบัญ">
+      <a href="#summary">แนวคิดหลัก</a>
+      <a href="#routing">Flow การ route</a>
+      <a href="#ambiguity">คำกำกวม</a>
+      <a href="#modules">ขอบเขต modules</a>
+      <a href="#requirements">Requirements</a>
+      <a href="#documents">ชุดเอกสาร</a>
+      <a href="#phases">แผนดำเนินงาน</a>
+      <a href="#security">ความปลอดภัย</a>
+    </nav>
+
+    <section id="summary">
+      <h2>แนวคิดหลัก</h2>
+      <p class="section-intro">ใช้ความสามารถของ module เป็นข้อมูลตั้งต้นของ router แทนการไล่เพิ่มประโยค prompt ทีละแบบ แต่ละ module จะประกาศว่าเข้าใจงานอะไร ต้องใช้ข้อมูลและสิทธิ์อะไร และคืนผลลัพธ์หน้าตาแบบไหน</p>
+      <div class="grid three">
+        <article class="card">
+          <h3>Capability Registry</h3>
+          <p>เก็บคำอธิบาย, intent, entity, filter, tool, permission และรูปแบบผลลัพธ์ของแต่ละความสามารถ เป็นแหล่งข้อมูลกลางที่ version control ได้</p>
+        </article>
+        <article class="card">
+          <h3>Hybrid Router</h3>
+          <p>ใช้ module anchor และตัวจับรูปแบบที่ชัดเจนก่อน ใช้ความหมายจาก descriptor ช่วยจัดอันดับ และเรียก Jev เมื่อจำเป็นต้องแยกความหมายซับซ้อน</p>
+        </article>
+        <article class="card">
+          <h3>ถามเมื่อยังไม่แน่ใจ</h3>
+          <p>ถ้าคำเดียวเข้าได้หลาย module หรือยังระบุ entity ไม่ได้ ให้เสนอทางเลือกสั้น ๆ แทนการเลือก module แบบสุ่ม</p>
+        </article>
+      </div>
+      <div class="callout" style="margin-top:16px">
+        <strong>หลักสำคัญ:</strong> Router เลือกได้เฉพาะ capability ที่ระบบประกาศและ implement ไว้ ความหมายจาก prompt ไม่ได้สร้าง MCP tool, GIS ID, permission หรือสิทธิ์เขียนข้อมูลขึ้นมาเอง
+      </div>
+    </section>
+
+    <section id="routing">
+      <h2>Flow การ route ที่เสนอ</h2>
+      <p class="section-intro">แยกการเข้าใจคำขอออกจากการเลือก tool และการอนุญาตเข้าถึงข้อมูล แต่ละช่วงส่งต่อผลแบบมีโครงสร้างให้ตรวจสอบได้</p>
+      <div class="flow">
+        <article class="step"><h3>1. อ่าน prompt และบริบท</h3><p>ปรับช่องว่างและภาษา รักษาความหมายเดิม และอ่านบริบทบทสนทนาตามการตั้งค่าที่เปิดใช้</p></article>
+        <article class="step"><h3>2. หา module และ intent</h3><p>สร้าง candidates จากคำบอก module, คำกริยา, ชนิดข้อมูล และ Module Capability Descriptors</p></article>
+        <article class="step"><h3>3. ตัดสินหรือถามเพิ่ม</h3><p>คำขอชัดไปต่อได้ คำขอก้ำกึ่งใช้ Jev ช่วยจำแนกหรือถามผู้ใช้เมื่อยังมีหลายความหมาย</p></article>
+        <article class="step"><h3>4. ตรวจความสามารถ</h3><p>ยืนยันว่า intent และ filters อยู่ในขอบเขตที่ MCP/GIS รองรับจริง ก่อนเตรียมคำเรียก</p></article>
+        <article class="step"><h3>5. ตรวจสิทธิ์ปัจจุบัน</h3><p>ตรวจ tenant, credential scope, tool allowlist และ GIS user View permission ทุก request</p></article>
+        <article class="step"><h3>6. เรียก GIS แบบจำกัด</h3><p>ใช้ tool ที่อนุมัติ จำกัดขอบเขตและจำนวนผล ไม่ใช้ select-all เพื่อแก้ความกำกวม</p></article>
+        <article class="step"><h3>7. แยกผลลัพธ์ให้ถูก</h3><p>แยก “ค้นสำเร็จแต่ไม่พบ” ออกจาก permission, transport, verification หรือ response error</p></article>
+        <article class="step"><h3>8. แสดงผลตามงาน</h3><p>ใช้ product cards, ตาราง, กราฟ หรือข้อความตาม response type ที่ capability กำหนด</p></article>
+      </div>
+      <div class="callout warning" style="margin-top:17px"><strong>Jev เป็นตัวช่วยจำแนก:</strong> ใช้เมื่อคำขอมีหลายความหมายหรือซับซ้อน ไม่จำเป็นต้องเรียกทุก prompt ถ้า Jev ไม่พร้อม ให้รับมือ prompt ที่ชัดด้วย router ภายใน และถามผู้ใช้เมื่อความมั่นใจไม่พอ</div>
+    </section>
+
+    <section id="ambiguity">
+      <h2>จัดการคำกำกวมโดยไม่ route ผิด</h2>
+      <p class="section-intro">ระบบควรแยกให้ได้ว่า prompt ระบุ module, การกระทำ และ entity ชัดแค่ไหน ถ้ารู้ module แล้วแต่ไม่รู้บทบาทของคำค้น ให้ถามเฉพาะข้อมูลที่ขาด</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Prompt</th><th>การตีความเบื้องต้น</th><th>พฤติกรรมที่ควรได้</th></tr></thead>
+          <tbody>
+            <tr><td><code>po outstanding</code></td><td>PO · outstanding list</td><td>เรียก capability สำหรับ PO outstanding ที่ GIS รองรับ แล้วแสดงตาราง</td></tr>
+            <tr><td><code>POs for Ruby</code></td><td>PO · supplier filter “Ruby”</td><td>ค้น supplier ใน tenant ปัจจุบันก่อน แล้วค้น PO เมื่อระบุ supplier ได้ชัด</td></tr>
+            <tr><td><code>PO Ruby</code></td><td>PO ชัด แต่ Ruby อาจเป็น supplier หรือชื่อสินค้า</td><td>ถามว่า Ruby เป็น supplier หรือสินค้า หากบริบทไม่ได้ชี้บทบาท</td></tr>
+            <tr><td><code>ruby</code></td><td>ไม่มี module anchor</td><td>ในหน้าค้นสินค้าเริ่มจาก catalog; หากมีหลายความหมาย ให้แสดงตัวเลือกที่เกี่ยวข้อง</td></tr>
+            <tr><td><code>born po</code></td><td>PO anchor กับชื่อค้น Born</td><td>ค้นใน supplier module ก่อนเรียก PO; ต้องใช้ supplier ID ที่ GIS คืนมา</td></tr>
+            <tr><td><code>born birthday</code></td><td>Customer birthday lookup</td><td>ใช้เส้นทาง customer ที่มี permission และ privacy guard ของตนเอง</td></tr>
+            <tr><td><code>exchange items by SKU</code></td><td>Exchange · มี filter SKU</td><td>คง route เป็น Exchange และแจ้งว่า filter นี้ไม่รองรับ ห้ามค้นแบบไม่มี SKU แทน</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="grid" style="margin-top:16px">
+        <article class="card"><h3>ลำดับสัญญาณ</h3><p>module ที่ระบุชัด → intent/action → บทบาท entity → บริบทหน้าจอและบทสนทนา → semantic match จาก descriptor</p></article>
+        <article class="card"><h3>ค้นข้าม module แบบมีขอบเขต</h3><p>ใช้เฉพาะ prompt ที่ไม่มี module ชัด จำกัดเฉพาะ candidate ที่สมเหตุผลและอ่านได้ พร้อมตรวจสิทธิ์ก่อนเรียก ห้ามค้นทุก module เหมารวม</p></article>
+      </div>
+    </section>
+
+    <section id="modules">
+      <h2>ขอบเขตการสำรวจ modules</h2>
+      <p class="section-intro">รายการต่อไปนี้เป็นหมวดที่ต้องนำไปทำ inventory เทียบกับเมนู GIS, FaroAI routes และ MCP <strong>ไม่ได้ยืนยันว่าทุก capability พร้อมใช้แล้ว</strong> สถานะสุดท้ายต้องอิง schema และผลเรียกจริงของแต่ละ tool</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>หมวด module</th><th>ตัวอย่าง intent ที่ควรตรวจ</th><th>สิ่งที่ registry ต้องระบุ</th></tr></thead>
+          <tbody>
+            <tr><td>Product Catalog / Discovery</td><td>ค้นสินค้า, ราคา, stock, product details</td><td>ชนิดสินค้า, attributes, filters, card layout, GIS verification</td></tr>
+            <tr><td>Purchase Orders / Procurement</td><td>list, status, outstanding, detail, preview/create</td><td>ความหมาย status, filter จริง, read/write risk, confirmation gate</td></tr>
+            <tr><td>Supplier</td><td>ค้น, ดูรายละเอียด, เพิ่มหรือเปิดใช้งาน</td><td>supplier identity resolution, required fields, duplicate checks, write guard</td></tr>
+            <tr><td>Inventory / Receiving</td><td>stock, receipt preview, receive, adjustment/transfer หากมี tool</td><td>read/write boundary, location scope, approval และ confirmation</td></tr>
+            <tr><td>Sales Reports</td><td>ยอดตาม SKU, metal, stone, size, collection, style, salesperson, item, aging</td><td>รายงานที่มีจริง, filters, date defaults, report permission, chart/table</td></tr>
+            <tr><td>Exchange</td><td>list, date range, exchange number, item lines</td><td>schema filters และ unsupported filters อย่างชัดเจน</td></tr>
+            <tr><td>Customer</td><td>วันเกิด, ค้นชื่อ, ข้อมูลติดต่อที่อนุญาต</td><td>PII policy, explicit tenant grant, actor permission และการไม่ส่ง PII ให้ model</td></tr>
+            <tr><td>Location / Zone / Voucher / Masters</td><td>ค้น master, ตรวจ dependency, setup ที่มี MCP รองรับ</td><td>lookup/create capability, dependency, fields ที่ห้ามเดา</td></tr>
+            <tr><td>Documents / Export / Base Skills</td><td>อ่านเอกสาร, เตรียม PO จากเอกสาร, export/edit PDF, data analysis</td><td>ชนิดไฟล์, consent, retention, source data, destination skill และ review gates</td></tr>
+            <tr><td>Knowledge / RAG</td><td>ค้นความรู้หรือเอกสารที่ tenant อนุมัติ</td><td>tenant isolation, document approval, citation/source, deletion lifecycle</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p style="margin-top:15px"><span class="tag">ข้อกำหนดสถานะ</span> ทุก capability ต้องถูกระบุเป็น <code>implemented</code>, <code>unavailable</code> หรือ <code>planned</code>; router และ suggestion แสดงได้เฉพาะ capability ที่ deploy และเปิดใช้จริง</p>
+    </section>
+
+    <section id="requirements">
+      <h2>Requirements ที่เสนอ</h2>
+      <p class="section-intro">ข้อกำหนดชุดนี้จะใช้เป็นเกณฑ์ตรวจรับของ spec และการทดสอบภายหลัง โดยต้องวัดการ route แยกจากการมีข้อมูลและความพร้อมของ MCP</p>
+      <div class="requirements">
+        <div class="req"><strong>FR-001</strong><span>ระบบต้อง route prompt ภาษาไทยและอังกฤษไปยัง module/intent ที่ตรงกับ capability ที่ลงทะเบียน แม้ผู้ใช้ไม่ได้พิมพ์ประโยคตัวอย่างตรงตัว</span></div>
+        <div class="req"><strong>FR-002</strong><span>ผลการจำแนกต้องเป็นโครงสร้างที่ตรวจสอบได้: module ID, intent ID, entities, filters, output mode, confidence และเหตุผลแบบไม่เปิดเผย chain-of-thought</span></div>
+        <div class="req"><strong>FR-003</strong><span>Jev/classifier เลือกได้เฉพาะ descriptor ที่ระบบส่งให้ ห้ามคืนชื่อ tool, GIS ID, tenant หรือ permission ที่ไม่ได้อยู่ใน allowlist</span></div>
+        <div class="req"><strong>FR-004</strong><span>เมื่อ module ชัดแต่ filter ไม่รองรับ ระบบต้องคง module เดิม แจ้ง filter ที่ขาดความสามารถ และไม่ลบ filter เพื่อทำ broad search</span></div>
+        <div class="req"><strong>FR-005</strong><span>เมื่อความหมายหลายแบบและมีผลต่อข้อมูลที่ค้น ระบบต้องถามเลือกหรือแสดงไม่เกิน 3–4 ตัวเลือกที่ชัดเจน แทนการเลือก module ผิด</span></div>
+        <div class="req"><strong>FR-006</strong><span>การค้นได้ 0 record ต้องแสดงเป็นผลสำเร็จที่ไม่มีรายการ ส่วน MCP, permission, verification และ malformed response ต้องเป็น error คนละประเภท</span></div>
+        <div class="req"><strong>FR-007</strong><span>ทุกการเรียก GIS ต้องตรวจ tenant context, credential scope, tool approval และ GIS user permission ณ เวลานั้น</span></div>
+        <div class="req"><strong>FR-008</strong><span>ข้อมูลอ่อนไหว เช่น customer PII ต้องอยู่ในเส้นทางที่กำหนด ไม่ส่งให้ Jev/model หาก policy ของ capability ห้ามส่ง</span></div>
+        <div class="req"><strong>FR-009</strong><span>การ route prompt แบบอ่านอย่างเดียวต้องไม่มี side effect; งานเขียนต้องอยู่ใน workflow ที่ระบุความเสี่ยงและยืนยันอย่างชัดเจน</span></div>
+        <div class="req"><strong>NFR-001</strong><span>วัดเวลาแยกเป็น normalization, routing, Jev, permission, MCP, validation และ rendering เพื่อเห็นคอขวดจริง</span></div>
+        <div class="req"><strong>NFR-002</strong><span>เก็บ audit ด้วย correlation ID และรหัสผลลัพธ์ หลีกเลี่ยง raw prompt, customer PII, credentials และผล GIS ที่ไม่จำเป็น</span></div>
+        <div class="req"><strong>NFR-003</strong><span>การแก้ descriptor ต้องมี version, reviewer, capability owner และตัวอย่างประเมินผลภาษาไทย/อังกฤษ</span></div>
+        <div class="req"><strong>NFR-004</strong><span>การเรียนรู้จาก prompt หรือผลของ tenant ต้องไม่ถูกนำไปรวมเรียนข้าม tenant ตามนโยบายปัจจุบัน</span></div>
+      </div>
+      <div class="callout" style="margin-top:17px"><strong>การวัดคุณภาพ:</strong> ตั้งชุด prompt ที่มีคำตอบอ้างอิงแยกตาม module และ intent แล้ววัด route accuracy, slot/filter accuracy, clarification accuracy, false-route rate, empty/error classification และ latency แยกกัน ชุด 300/500 prompt ใช้ทดสอบการรับรู้รูปแบบ ไม่ใช้แทน live data verification</div>
+    </section>
+
+    <section id="documents">
+      <h2>ชุดเอกสารที่ควรใช้ร่วมกัน</h2>
+      <div class="grid">
+        <article class="card">
+          <h3>ADR ใหม่ · เสนอเป็น ADR-0070</h3>
+          <p><strong>ชื่อ:</strong> Capability-driven hybrid routing across business modules</p>
+          <ul>
+            <li>ตัดสินใจใช้ descriptor registry และ router แบบผสม</li>
+            <li>กำหนดบทบาท Jev, fallback และ clarification</li>
+            <li>กำหนดขอบเขต cross-module lookup, auth และ no-data semantics</li>
+            <li>บันทึกทางเลือกที่พิจารณาและเงื่อนไขทบทวน</li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>Spec หลัก · ขยายเอกสารเดิม</h3>
+          <p>ใช้ <code>module-capability-descriptors-and-intent-mapping.md</code> เป็นแหล่งข้อกำหนดหลัก เพิ่ม module inventory ครบทุกส่วน, descriptor schema, route response contract, ambiguity policy และ state ของ capability</p>
+        </article>
+        <article class="card">
+          <h3>Requirements แยก</h3>
+          <p>เพิ่ม <code>documents/requirements/module-intent-routing-requirements.md</code> สำหรับ FR/NFR, acceptance criteria, ชุดประเมินผล และ traceability ไปยัง spec/ADR</p>
+        </article>
+        <article class="card">
+          <h3>ปรับเอกสารที่เกี่ยวข้อง</h3>
+          <p>อัปเดต short-form prompts และ contextual suggestions ให้ชี้กลับ spec หลัก ระบุว่า catalog เป็นตัวอย่าง/alias ไม่ใช่รายการคำที่ระบบต้องจำทั้งหมด</p>
+        </article>
+      </div>
+      <div class="callout warning" style="margin-top:17px"><strong>สถานะเอกสารปัจจุบัน:</strong> spec capability mapping ที่มีอยู่เป็น Proposed; ADR-0065 และ ADR-0068 เป็น Accepted สำหรับขอบเขตเดิม; ADR-0069 เป็น Proposed เรื่อง post-answer follow-ups แผนใหม่ควรเชื่อมโยงและขยายเอกสารเหล่านี้ ไม่เขียน decision ซ้ำหรือเปลี่ยนสถานะเดิมโดยเงียบ ๆ</div>
+      <div class="refs" style="margin-top:18px">
+        <a href="module-capability-descriptors-and-intent-mapping.md">Capability descriptor spec</a>
+        <a href="short-form-read-prompts.md">Short-form read prompts</a>
+        <a href="contextual-prompt-suggestions.md">Contextual suggestions</a>
+        <a href="faroai-gis-user-mcp-authorization.md">GIS user authorization</a>
+      </div>
+    </section>
+
+    <section id="phases">
+      <h2>ลำดับการพัฒนา</h2>
+      <div class="phase"><div class="phase-no">ระยะ 0 · สำรวจ</div><div><h3>ทำ capability inventory ทุก module</h3><p>เทียบเมนู/หน้าย่อย, FaroAI routes, MCP tools และ authorization scopes ระบุความสามารถจริงกับรายการที่ยังไม่มี backend/tool โดยไม่แก้ code</p></div></div>
+      <div class="phase"><div class="phase-no">ระยะ 1 · ตกลงแบบ</div><div><h3>ทบทวน ADR, spec และ requirements</h3><p>ล็อก descriptor schema, response contract, ambiguity thresholds จากชุดข้อมูลประเมิน และพฤติกรรมเมื่อ Jev ใช้ไม่ได้</p></div></div>
+      <div class="phase"><div class="phase-no">ระยะ 2 · Registry</div><div><h3>ลง descriptors สำหรับ capability ที่ implement แล้ว</h3><p>เริ่มจาก module ที่มี route และ MCP tool พร้อม ระบุ owner, version, permissions, supported filters และ render type; รายการที่ยังไม่พร้อมระบุสถานะ unavailable/planned</p></div></div>
+      <div class="phase"><div class="phase-no">ระยะ 3 · Shadow</div><div><h3>ประเมิน router โดยยังไม่เปลี่ยนผลผู้ใช้</h3><p>บันทึกผล route แบบลดข้อมูลส่วนตัว เทียบกับ label ในชุดประเมิน หาคำกำกวมและต้นทุนเวลาแยกตาม module</p></div></div>
+      <div class="phase"><div class="phase-no">ระยะ 4 · เปิดใช้</div><div><h3>เปิดทีละกลุ่ม capability</h3><p>เริ่มจาก prompt ชัดและ read-only; เปิด clarification สำหรับ prompt ก้ำกึ่ง; เปิด write workflows แยกภายใต้ confirmation ที่มีอยู่</p></div></div>
+      <div class="phase"><div class="phase-no">ระยะ 5 · ดูแล</div><div><h3>ปรับ registry จากหลักฐานที่ตรวจสอบแล้ว</h3><p>ใช้ route error, user clarification และผลตรวจของผู้ดูแลเพื่อแก้ descriptors โดย tenant data และการเรียนรู้ยังคงแยก tenant</p></div></div>
+    </section>
+
+    <section id="security">
+      <h2>เงื่อนไขความปลอดภัยและประสิทธิภาพ</h2>
+      <div class="grid">
+        <article class="card"><h3>สิทธิ์แยกจาก intent</h3><p>การ route ไป module ไม่ใช่สิทธิ์เข้าถึง ต้องตรวจ app credential, approved MCP tool และสิทธิ์ View ของผู้ใช้ GIS อีกครั้งทุก request</p></article>
+        <article class="card"><h3>Tenant isolation</h3><p>tenant มาจาก authenticated/signed context ฝั่ง server ไม่รับ tenant ID หรือ database name จาก prompt และไม่ใช้ข้อมูลเรียนรู้ข้าม tenant</p></article>
+        <article class="card"><h3>ไม่สับสนระหว่าง 0 กับ error</h3><p>แสดง “ไม่พบรายการ” ได้เมื่อ GIS call สำเร็จและ response ผ่าน validation เท่านั้น ความผิดพลาดของ transport/permission/verification ต้องคงเป็น error</p></article>
+        <article class="card"><h3>ลด latency โดยไม่ลด guard</h3><p>cache descriptor และ MCP schema ตาม version, route คำขอชัดโดยไม่เรียก Jev, วัดเวลารายช่วง และใช้ bounded parallel lookup เฉพาะ capability ที่อนุญาต</p></article>
+      </div>
+      <p style="margin-top:18px"><strong>Qdrant:</strong> ไม่จำเป็นสำหรับเก็บ capability registry ขนาดเล็กและ versioned นี้ เริ่มด้วย registry ที่ตรวจ review ได้ก่อน หากภายหลังใช้ semantic index ให้แยก index ของความรู้ต่อ tenant และคงการตรวจสิทธิ์บน server เช่นเดิม</p>
+    </section>
+
+    <footer class="footer">
+      เอกสารนี้เป็นแผนสำหรับทบทวนการออกแบบ ยังไม่ได้เพิ่ม capability, MCP tool, permission หรือเปลี่ยนพฤติกรรมการค้นหาในระบบ<br>
+      เส้นทางไฟล์: <code>documents/spec/module-intent-routing-plan.html</code>
+    </footer>
+  </main>
+</body>
+</html>

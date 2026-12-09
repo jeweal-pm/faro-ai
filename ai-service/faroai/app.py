@@ -8,7 +8,13 @@ import math
 import re
 import base64
 import binascii
+import hmac
+import time
+import threading
 import uuid
+import unicodedata
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -29,9 +35,24 @@ from psycopg.rows import dict_row
 
 from .security import verify_internal_request
 from .base_skills import SkillRegistryError, eligible_chat_skill, get_base_skills
-from .routing import available_mcp_sources, call_approved_mcp_tool, call_live_tool, call_product_mcp_tool, choose_document_model, choose_procurement_plan, choose_product_generation_model, choose_route, list_approved_mcp_tool_specs, mcp_test_error_code, test_mcp_connection
+from .routing import available_mcp_sources, call_approved_mcp_tool, call_live_tool, call_product_mcp_tool, choose_document_model, choose_procurement_plan, choose_product_generation_model, choose_route, is_product_discovery_query, is_simple_po_read_prompt, list_approved_mcp_tool_specs, mcp_test_error_code, normalize_compact_product_query, test_mcp_connection
 from .mcp_products import remove_excluded_stone_shapes
 from .skill_analysis import analyze_loaded_purchase_orders
+from .gis_permissions import authorize_gis_module_view, gis_view_module_for_prompt
+from .sales_reports import (
+    REPORT_TYPES,
+    SALES_OVERVIEW_REPORT_TYPES,
+    detect_sales_report_type,
+    is_sales_overview_prompt,
+    sales_report_arguments,
+)
+from .exchange_prompts import parse_exchange_prompt
+from .short_prompts import (expand_short_birthday_prompt, expand_short_po_prompt, is_bare_po_module_prompt,
+                            is_explicit_po_approval_request, is_po_outstanding_request,
+                            parse_approve_po_target, parse_compact_po_list_status,
+                            parse_po_approval_help_target, parse_short_po_supplier_query)
+from .prompt_matching import (is_compact_catalog_probe, suggest_product_empty_result_prompts,
+                              suggest_prompts)
 from .settings import settings
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -39,7 +60,7 @@ logger = logging.getLogger("faroai.ai")
 PROCUREMENT_SYSTEM_PROMPT = Path(__file__).with_name("po_inventory_prompt.txt").read_text(encoding="utf-8")
 PROCUREMENT_TOOL_NAMES = {
     "get_product_master_data", "search_locations", "get_location", "search_po_products", "preview_purchase_order",
-    "search_purchase_orders", "get_purchase_order", "preview_inventory_receipt",
+    "search_purchase_orders", "search_outstanding_purchase_orders", "get_purchase_order", "preview_inventory_receipt",
     "get_mcp_bulk_job_status", "search_suppliers", "get_supplier",
 }
 PROCUREMENT_MUTATION_TOOLS = {
@@ -47,10 +68,49 @@ PROCUREMENT_MUTATION_TOOLS = {
 }
 PROCUREMENT_REQUIRED_TOOLS = (PROCUREMENT_TOOL_NAMES - {"get_mcp_bulk_job_status"}) | PROCUREMENT_MUTATION_TOOLS
 
+
+def _sales_report_error_code(value: Any) -> str:
+    if isinstance(value, str) and re.fullmatch(r"[a-z0-9_]{1,60}", value):
+        return value
+    return "sales_report_unavailable"
+
+
+def _fetch_sales_report_overview(
+    tenant_id: str,
+    source: dict[str, Any],
+    message: str,
+    lang: str,
+) -> list[dict[str, Any]]:
+    """Fetch every configured sales-menu report with bounded parallelism."""
+    def fetch(report_type: str) -> dict[str, Any]:
+        arguments = sales_report_arguments(message, report_type, limit=10)
+        result = call_live_tool(
+            tenant_id, source, "get_sales_report", message, lang,
+            tool_arguments=arguments,
+        )
+        report = result.get("sales_report") if result.get("success") else None
+        if isinstance(report, dict) and report.get("report_type") == report_type and isinstance(report.get("data"), list):
+            return {**report, "status": "success"}
+        return {
+            "report_type": report_type,
+            "status": "unavailable",
+            "data": None,
+            "error_code": _sales_report_error_code(result.get("error")),
+        }
+
+    # GIS MCP currently accepts one report_type per invocation. Bound fan-out
+    # so the overview stays responsive without opening eleven MCP sessions at once.
+    with ThreadPoolExecutor(max_workers=min(4, len(SALES_OVERVIEW_REPORT_TYPES))) as executor:
+        return list(executor.map(fetch, SALES_OVERVIEW_REPORT_TYPES))
+
 app = FastAPI(title="FaroAI Internal AI Service", docs_url=None, redoc_url=None)
 qdrant = QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key, timeout=5)
 redis = Redis.from_url(settings.redis_url, decode_responses=True, socket_timeout=3)
 embedder: TextEmbedding | None = None
+_PRODUCT_IMAGE_TEXT_QUERY_CACHE: OrderedDict[str, tuple[float, list[float]]] = OrderedDict()
+_PRODUCT_IMAGE_TEXT_QUERY_CACHE_LOCK = threading.Lock()
+_PRODUCT_IMAGE_TEXT_QUERY_CACHE_TTL_SECONDS = 300
+_PRODUCT_IMAGE_TEXT_QUERY_CACHE_MAX_ENTRIES = 128
 
 
 @app.exception_handler(RequestValidationError)
@@ -103,6 +163,9 @@ class MCPConnectionConfig(BaseModel):
     api_key: str = Field(min_length=1, max_length=4000)
     auth_method: str = Field(default="bearer", pattern="^(bearer|x-api-key)$")
     allowed_tools: list[str] = Field(min_length=1, max_length=50)
+    # Opaque, short-lived assertion minted by GIS after its session is verified.
+    # The GIS MCP verifies it; FaroAI never interprets user/role claims.
+    actor_context: str = Field(default="", max_length=2048)
 
 
 class GenerateProductDraftsRequest(BaseModel):
@@ -134,6 +197,14 @@ class ProductMcpToolSchemasRequest(BaseModel):
     mcp_connection: MCPConnectionConfig
     tools: list[Literal["create_product_master", "create_product_masters_bulk", "search_locations",
                         "create_location", "create_voucher_type", "get_mcp_bulk_job_status"]] = Field(min_length=1, max_length=6)
+
+
+class GisModuleAuthorizationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tenant_id: uuid.UUID
+    correlation_id: str = Field(min_length=8, max_length=80, pattern=r"^[A-Za-z0-9._-]+$")
+    mcp_connection: MCPConnectionConfig
+    module: Literal["Inventory", "Product", "Customer", "Analytical_reports"]
 
 
 class ProcurementAssistantRequest(BaseModel):
@@ -209,7 +280,7 @@ class ProcurementToolRequest(BaseModel):
     mcp_connection: MCPConnectionConfig
     tool: Literal[
         "get_product_master_data", "search_locations", "get_location", "search_po_products", "preview_purchase_order",
-        "create_purchase_order", "create_location", "search_purchase_orders", "get_purchase_order",
+        "create_purchase_order", "create_location", "search_purchase_orders", "search_outstanding_purchase_orders", "get_purchase_order",
         "preview_inventory_receipt", "receive_inventory", "create_voucher_type", "get_mcp_bulk_job_status",
         "search_suppliers", "get_supplier", "create_supplier", "activate_supplier",
     ]
@@ -221,12 +292,15 @@ class ChatRequest(BaseModel):
     tenant_id: uuid.UUID
     correlation_id: str = Field(min_length=8, max_length=80, pattern=r"^[A-Za-z0-9._-]+$")
     consent: dict[str, bool]
+    scopes: list[str] = Field(default_factory=list, max_length=30)
     decision_api_key: str = Field(default="", max_length=4000)
     provider_candidates: list[ModelConfig] = Field(default_factory=list, max_length=100)
     mcp_connections: list[MCPConnectionConfig] = Field(default_factory=list, max_length=20)
     message: str = Field(min_length=1, max_length=500)
     image_base64: str | None = Field(default=None, max_length=2_000_000)
     image_media_type: Literal["image/jpeg", "image/png", "image/webp"] | None = None
+    image_query_credit_reserved: bool = False
+    image_text_search_credit_reserved: bool = False
     history: list[HistoryItem] = Field(default_factory=list, max_length=8)
     state: dict[str, Any] = Field(default_factory=dict)
 
@@ -412,17 +486,11 @@ def record_learning_candidate(
     language: str, sources: list[dict[str, Any]],
 ) -> bool:
     local_consent = bool(request.consent.get("ai_training_local", False))
-    shared_consent = bool(request.consent.get("ai_training_shared", False))
     rag_consent = bool(request.consent.get("ai_improve", False))
-    # Consent is sent by the authenticated tenant backend from the customer's
-    # separate consent UI. Hosted multi-tenant use is safe because each row is
-    # permanently scoped to this tenant and export re-checks tenant authorization.
+    # Consent is sent by the authenticated tenant backend. Candidate records are
+    # permanently scoped to their owning tenant.
     local_allowed = local_consent and settings.local_llm_enabled
-    shared_allowed = (
-        shared_consent and settings.shared_training_enabled
-        and settings.deployment_mode != "self_hosted"
-    )
-    if not rag_consent and not local_allowed and not shared_allowed:
+    if not rag_consent and not local_allowed:
         return False
     question = scrub_learning_text(request.message, 4000)
     response = scrub_learning_text(answer, 8000)
@@ -435,22 +503,14 @@ def record_learning_candidate(
     ]
     digest = hashlib.sha256(f"{tenant_id}\n{question}\n{response}".encode("utf-8")).digest()
     with closing(connection()) as conn, conn.cursor() as cur:
-        shared_authorized = False
-        if shared_allowed:
-            cur.execute("SELECT shared_training_authorized FROM tenant_learning_settings WHERE tenant_id=%s", (tenant_id,))
-            row = cur.fetchone()
-            shared_authorized = bool(row and row["shared_training_authorized"])
         final_local = local_allowed
-        final_shared = shared_allowed and shared_authorized
-        if not rag_consent and not final_local and not final_shared:
-            return False
         cur.execute(
             """INSERT INTO learning_candidates
                  (tenant_id,question,generated_answer,provider,model,language,source_refs,rag_consent,local_consent,shared_consent,
                   policy_version,correlation_id,content_hash)
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (tenant_id, question, response, provider, model, language, json.dumps(safe_sources), rag_consent, final_local,
-             final_shared, settings.learning_policy_version, request.correlation_id, digest),
+             False, settings.learning_policy_version, request.correlation_id, digest),
         )
         conn.commit()
     return True
@@ -889,6 +949,362 @@ def rerank_live_products_with_vectors(tenant_id: str, message: str, products: li
         ranks.get(str(product.get("id")), len(ranks) + original_order[str(product.get("id"))]),
         original_order[str(product.get("id"))],
     ))
+
+
+_DIRECT_PRODUCT_QUERY_STOPWORDS = {
+    "a", "an", "and", "are", "for", "find", "get", "give", "have", "i", "in", "is", "item",
+    "jewelry", "jewellery", "look", "me", "of", "please", "product", "products", "search", "show",
+    "some", "the", "to", "want", "with", "ขอ", "ดู", "หา", "ค้น", "สินค้า", "หน่อย",
+    "wife", "husband", "fiance", "fiancee", "girlfriend", "boyfriend", "mother", "father",
+    "daughter", "son", "friend", "client", "bride", "groom", "myself",
+}
+
+
+def _direct_product_terms(text: str) -> set[str]:
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    tokens = re.findall(r"[^\W_]+", normalized, flags=re.UNICODE)
+    terms = set()
+    for token in tokens:
+        if token in _DIRECT_PRODUCT_QUERY_STOPWORDS or len(token) < 2:
+            continue
+        singular = token[:-1] if len(token) > 4 and token.endswith("s") else token
+        terms.add(singular)
+    return terms
+
+
+def _has_direct_product_match(query: str, products: list[dict[str, Any]]) -> bool:
+    """Avoid semantic embedding when GIS already returned an exact text match."""
+    query_terms = _direct_product_terms(query)
+    if not query_terms:
+        return False
+    normalized_query = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", query).casefold()).strip()
+
+    for product in products:
+        if not isinstance(product, dict):
+            continue
+        values: list[str] = []
+        for key in ("sku", "name", "productType", "metal", "metalColor", "stoneType", "stoneShape", "summary"):
+            value = product.get(key)
+            if isinstance(value, str):
+                values.append(value)
+        attributes = product.get("verifiedAttributes")
+        if isinstance(attributes, dict):
+            for value in attributes.values():
+                if isinstance(value, str):
+                    values.append(value)
+                elif isinstance(value, list):
+                    values.extend(item for item in value if isinstance(item, str))
+        product_text = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", " ".join(values)).casefold()).strip()
+        if normalized_query and normalized_query in product_text:
+            return True
+        product_terms = _direct_product_terms(product_text)
+        if query_terms.issubset(product_terms):
+            return True
+    return False
+
+
+def _product_image_collection(model_id: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9]+", "_", model_id).strip("_").lower()
+    if not slug or len(slug) > 100:
+        return ""
+    return "faroai_product_images_v1_" + slug
+
+
+def _tenant_product_image_models(tenant_id: str) -> tuple[str, str] | None:
+    try:
+        with closing(connection()) as conn, conn.cursor() as cur:
+            cur.execute("""SELECT i.embedding_model,i.tag_model_id FROM tenant_product_image_indexes i
+                WHERE i.tenant_id=%s
+                  AND i.embedding_model=(SELECT setting_value->>'model_id' FROM platform_runtime_settings
+                    WHERE setting_key='product_image_embedding_model' LIMIT 1)
+                  AND i.tag_model_id=(SELECT setting_value->>'model_id' FROM platform_runtime_settings
+                    WHERE setting_key='product_image_tag_model' LIMIT 1)
+                GROUP BY i.embedding_model,i.tag_model_id
+                ORDER BY max(i.indexed_at) DESC LIMIT 1""", (tenant_id,))
+            row = cur.fetchone()
+            embedding_model = row["embedding_model"] if row else None
+            tag_model = row["tag_model_id"] if row else None
+            if (isinstance(embedding_model, str) and re.fullmatch(r"[a-zA-Z0-9._/-]{1,100}", embedding_model)
+                    and isinstance(tag_model, str) and re.fullmatch(r"[a-zA-Z0-9._/-]{1,100}", tag_model)):
+                return embedding_model, tag_model
+            return None
+    except Exception:
+        # Migrations or a tenant's first index may not exist yet; retain the
+        # existing image-to-text search path until this tenant has vectors.
+        return None
+
+
+def _embed_product_search_image(tenant_id: str, model_id: str, media_type: str, image: bytes) -> list[float] | None:
+    if len(settings.internal_secret) < 32:
+        raise HTTPException(status_code=503, detail="image_search_unavailable")
+    collection = _product_image_collection(model_id)
+    if not collection:
+        return None
+    try:
+        if not qdrant.collection_exists(collection):
+            return None
+        count = qdrant.count(collection_name=collection, count_filter=models.Filter(must=[
+            models.FieldCondition(key="tenant_id", match=models.MatchValue(value=tenant_id)),
+            models.FieldCondition(key="embedding_model", match=models.MatchValue(value=model_id)),
+        ]), exact=True).count
+        if count < 1:
+            return None
+        payload = {"tenant_id": tenant_id, "embedding_model": model_id, "media_type": media_type,
+                   "image_base64": base64.b64encode(image).decode("ascii")}
+        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        timestamp = str(int(time.time()))
+        signature = hmac.new(settings.internal_secret.encode(), f"{timestamp}.{body}".encode(), hashlib.sha256).hexdigest()
+        response = httpx.post(
+            f"{settings.gateway_internal_url.rstrip('/')}/internal/v1/product-image-search/embed",
+            content=body, headers={"content-type": "application/json", "x-faroai-timestamp": timestamp,
+                                  "x-faroai-signature": signature},
+            timeout=75, follow_redirects=False, trust_env=False,
+        )
+        data = response.json() if response.headers.get("content-type", "").startswith("application/json") else {}
+        if not response.is_success or not isinstance(data, dict) or data.get("success") is not True:
+            code = data.get("error") if isinstance(data, dict) else None
+            if code in {"image_search_model_changed", "image_search_index_unavailable"}:
+                return None
+            if code == "image_embedding_failed_after_dispatch":
+                raise HTTPException(status_code=502, detail=code)
+            raise HTTPException(status_code=503, detail="image_search_unavailable")
+        result = data.get("data")
+        vector = result.get("vector") if isinstance(result, dict) and result.get("embedding_model") == model_id else None
+        if not isinstance(vector, list) or len(vector) != 1024 or any(
+            isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+            for value in vector
+        ):
+            raise HTTPException(status_code=502, detail="image_search_embedding_invalid")
+        return [float(value) for value in vector]
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.warning(json.dumps({"event": "product_image_query_embedding_failed", "tenant_id": tenant_id,
+                                   "error_type": type(error).__name__}))
+        raise HTTPException(status_code=503, detail="image_search_unavailable") from None
+
+
+def _product_image_text_cache_key(tenant_id: str, model_id: str, query: str) -> str:
+    normalized = re.sub(r"\s+", " ", clean_text(query, 500)).casefold().strip()
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    return f"{tenant_id}:{model_id}:{digest}"
+
+
+def _cached_product_image_text_embedding(cache_key: str) -> list[float] | None:
+    now = time.monotonic()
+    with _PRODUCT_IMAGE_TEXT_QUERY_CACHE_LOCK:
+        cached = _PRODUCT_IMAGE_TEXT_QUERY_CACHE.get(cache_key)
+        if not cached:
+            return None
+        expires_at, vector = cached
+        if expires_at <= now:
+            _PRODUCT_IMAGE_TEXT_QUERY_CACHE.pop(cache_key, None)
+            return None
+        _PRODUCT_IMAGE_TEXT_QUERY_CACHE.move_to_end(cache_key)
+        return vector
+
+
+def _cache_product_image_text_embedding(cache_key: str, vector: list[float]) -> None:
+    with _PRODUCT_IMAGE_TEXT_QUERY_CACHE_LOCK:
+        _PRODUCT_IMAGE_TEXT_QUERY_CACHE[cache_key] = (
+            time.monotonic() + _PRODUCT_IMAGE_TEXT_QUERY_CACHE_TTL_SECONDS, vector,
+        )
+        _PRODUCT_IMAGE_TEXT_QUERY_CACHE.move_to_end(cache_key)
+        while len(_PRODUCT_IMAGE_TEXT_QUERY_CACHE) > _PRODUCT_IMAGE_TEXT_QUERY_CACHE_MAX_ENTRIES:
+            _PRODUCT_IMAGE_TEXT_QUERY_CACHE.popitem(last=False)
+
+
+def _embed_product_search_text(
+    tenant_id: str, model_id: str, query: str, credit_reserved: bool,
+) -> tuple[list[float] | None, bool]:
+    """Embed only an approved product query into the tenant's active image-vector space.
+
+    The bounded in-memory cache stores vectors keyed by a hash of the normalized
+    query and tenant/model, never the raw search text. A cache hit has no provider
+    dispatch and therefore does not consume a model-request credit.
+    """
+    cache_key = _product_image_text_cache_key(tenant_id, model_id, query)
+    cached = _cached_product_image_text_embedding(cache_key)
+    if cached is not None:
+        return cached, False
+    if not credit_reserved or len(settings.internal_secret) < 32:
+        return None, False
+    collection = _product_image_collection(model_id)
+    if not collection:
+        return None, False
+    dispatch_may_have_occurred = False
+    try:
+        if not qdrant.collection_exists(collection):
+            return None, False
+        count = qdrant.count(collection_name=collection, count_filter=models.Filter(must=[
+            models.FieldCondition(key="tenant_id", match=models.MatchValue(value=tenant_id)),
+            models.FieldCondition(key="embedding_model", match=models.MatchValue(value=model_id)),
+        ]), exact=True).count
+        if count < 1:
+            return None, False
+        payload = {"tenant_id": tenant_id, "embedding_model": model_id,
+                   "query": clean_text(query, 500)}
+        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        timestamp = str(int(time.time()))
+        signature = hmac.new(settings.internal_secret.encode(), f"{timestamp}.{body}".encode(), hashlib.sha256).hexdigest()
+        try:
+            response = httpx.post(
+                f"{settings.gateway_internal_url.rstrip('/')}/internal/v1/product-image-search/embed-text",
+                content=body, headers={"content-type": "application/json", "x-faroai-timestamp": timestamp,
+                                      "x-faroai-signature": signature},
+                timeout=17, follow_redirects=False, trust_env=False,
+            )
+        except httpx.TimeoutException:
+            # The gateway may have dispatched the request before the internal
+            # response timed out, so conservatively retain the reserved credit.
+            return None, True
+        except httpx.ConnectError:
+            # A failed connection to the internal gateway cannot have reached
+            # OpenRouter, so this attempt did not dispatch a provider call.
+            return None, False
+        except Exception:
+            # Other transport failures can happen after the gateway received
+            # and forwarded the signed request; preserve credit conservatively.
+            return None, True
+        dispatch_may_have_occurred = response.is_success or response.status_code >= 502
+        try:
+            data = response.json() if response.headers.get("content-type", "").startswith("application/json") else {}
+        except ValueError:
+            # A malformed successful response, or a gateway error after its
+            # provider call, may still have incurred OpenRouter cost.
+            return None, response.is_success or response.status_code >= 502
+        if not response.is_success or not isinstance(data, dict) or data.get("success") is not True:
+            code = data.get("error") if isinstance(data, dict) else None
+            dispatched = code == "image_text_embedding_failed_after_dispatch"
+            if not isinstance(code, str):
+                dispatched = response.is_success or response.status_code >= 502
+            return None, dispatched
+        result = data.get("data")
+        vector = result.get("vector") if isinstance(result, dict) and result.get("embedding_model") == model_id else None
+        if not isinstance(vector, list) or len(vector) != 1024 or any(
+            isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+            for value in vector
+        ):
+            return None, True
+        normalized_vector = [float(value) for value in vector]
+        _cache_product_image_text_embedding(cache_key, normalized_vector)
+        return normalized_vector, True
+    except Exception as error:
+        logger.warning(json.dumps({"event": "product_image_text_embedding_failed", "tenant_id": tenant_id,
+                                   "error_type": type(error).__name__}))
+        return None, dispatch_may_have_occurred
+
+
+def _product_image_candidates(
+    tenant_id: str, model_id: str, tag_model_id: str, vector: list[float], limit: int = 20,
+) -> list[dict[str, Any]]:
+    collection = _product_image_collection(model_id)
+    if not collection or not qdrant.collection_exists(collection):
+        return []
+    result = qdrant.query_points(
+        collection_name=collection, query=vector,
+        query_filter=models.Filter(must=[
+            models.FieldCondition(key="tenant_id", match=models.MatchValue(value=tenant_id)),
+            models.FieldCondition(key="embedding_model", match=models.MatchValue(value=model_id)),
+            models.FieldCondition(key="tag_model_id", match=models.MatchValue(value=tag_model_id)),
+        ]),
+        limit=max(1, min(30, limit)), with_payload=True,
+    )
+    candidates = []
+    seen = set()
+    for point in result.points:
+        payload = point.payload or {}
+        product_id, sku = payload.get("product_id"), payload.get("sku")
+        if (payload.get("tenant_id") != tenant_id or payload.get("embedding_model") != model_id
+                or payload.get("tag_model_id") != tag_model_id
+                or not isinstance(product_id, str) or not product_id or product_id in seen
+                or not isinstance(sku, str) or not sku.strip()):
+            continue
+        seen.add(product_id)
+        candidates.append({"product_id": product_id, "sku": sku.strip()[:120], "score": float(point.score or 0)})
+    return candidates
+
+
+def _search_indexed_products_by_text(
+    tenant_id: str, query: str, credit_reserved: bool,
+    dispatch_state: dict[str, bool] | None = None,
+) -> dict[str, Any]:
+    """Find tenant-scoped visual candidates from an approved product query."""
+    result: dict[str, Any] = {"candidates": [], "dispatched": False}
+    selected_models = _tenant_product_image_models(tenant_id)
+    if not selected_models:
+        return result
+    model_id, tag_model_id = selected_models
+    query_vector, result["dispatched"] = _embed_product_search_text(
+        tenant_id, model_id, query, credit_reserved,
+    )
+    if dispatch_state is not None and result["dispatched"]:
+        dispatch_state["dispatched"] = True
+    if query_vector is None:
+        return result
+    try:
+        candidates = _product_image_candidates(tenant_id, model_id, tag_model_id, query_vector, limit=12)
+    except Exception as error:
+        logger.warning(json.dumps({"event": "product_image_text_vector_search_failed", "tenant_id": tenant_id,
+                                   "error_type": type(error).__name__}))
+        return result
+    result["candidates"] = candidates
+    return result
+
+
+def _hydrate_indexed_product_candidates(
+    tenant_id: str, source: dict[str, Any], candidates: list[dict[str, Any]],
+    lang: str, filters: dict[str, Any], existing_products: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Hydrate only missing vector candidates and accept exact GIS product IDs."""
+    if filters or not candidates or "search_products" not in (source.get("allowed_tools") or []):
+        return []
+    existing_ids = {
+        str(product.get("id") or "") for product in existing_products
+        if isinstance(product, dict) and product.get("id")
+    }
+    # Normal GIS results already provide authoritative records for these IDs;
+    # avoid extra MCP calls for them and hydrate only a small missing top set.
+    bounded_candidates = [candidate for candidate in candidates
+                          if candidate.get("product_id") not in existing_ids][:4]
+    if not bounded_candidates:
+        return []
+
+    def hydrate(candidate: dict[str, Any]) -> dict[str, Any] | None:
+        lookup = call_live_tool(
+            tenant_id, source, "search_products", candidate["sku"], lang, {},
+            retry_read_only=False,
+        )
+        if not lookup.get("success") or not lookup.get("products_valid"):
+            return None
+        candidate_id = candidate["product_id"]
+        candidate_sku = candidate["sku"].casefold()
+        for product in lookup.get("products", []):
+            if not isinstance(product, dict) or str(product.get("id") or "") != candidate_id:
+                continue
+            product_sku = product.get("sku")
+            if isinstance(product_sku, str) and product_sku.strip().casefold() != candidate_sku:
+                continue
+            return product
+        return None
+
+    executor = ThreadPoolExecutor(max_workers=min(4, len(bounded_candidates)))
+    futures = [executor.submit(hydrate, candidate) for candidate in bounded_candidates]
+    hydrated: list[dict[str, Any]] = []
+    try:
+        for future in as_completed(futures, timeout=10):
+            try:
+                product = future.result()
+            except Exception:
+                product = None
+            if product is not None:
+                hydrated.append(product)
+    except TimeoutError:
+        logger.warning(json.dumps({"event": "product_image_text_candidate_hydration_timed_out",
+                                   "tenant_id": tenant_id}))
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    return hydrated
 
 
 def search_products(tenant_id: str, message: str, filters: dict[str, Any], limit: int = 6) -> tuple[list[dict[str, Any]], int]:
@@ -1382,6 +1798,20 @@ def generate_product_drafts(request: GenerateProductDraftsRequest) -> dict[str, 
             "decision_used": chosen_id is not None, "completion_tokens": total_completion_tokens}
 
 
+@app.post("/internal/v1/gis/authorize-view", dependencies=[Depends(verify_internal_request)])
+def authorize_gis_view(request: GisModuleAuthorizationRequest) -> dict[str, Any]:
+    """Preflight a GIS module View grant before Jev/provider work begins."""
+    allowed = authorize_gis_module_view(
+        str(request.tenant_id), request.mcp_connection.model_dump(), request.module,
+    )
+    if allowed is None:
+        raise HTTPException(status_code=503, detail="gis_module_authorization_unavailable")
+    if not allowed:
+        raise HTTPException(status_code=403, detail="gis_module_view_required")
+    return {"success": True, "module": request.module, "authorized": True,
+            "correlation_id": request.correlation_id}
+
+
 @app.post("/internal/v1/products/mcp-tool", dependencies=[Depends(verify_internal_request)])
 def call_product_tool(request: ProductMcpToolRequest) -> dict[str, Any]:
     result = call_product_mcp_tool(str(request.tenant_id), request.mcp_connection.model_dump(),
@@ -1799,6 +2229,9 @@ def _is_supplier_search_request(context: str) -> bool:
 
 
 def _is_read_only_po_lookup(context: str) -> bool:
+    expanded = expand_short_po_prompt(context)
+    if expanded:
+        context = expanded
     if _is_inventory_receive_request(context):
         return False
     if _is_po_creation_request(context):
@@ -1829,6 +2262,8 @@ def _required_procurement_read_tools(context: str) -> set[str]:
         return {"get_product_master_data", "search_locations", "get_location", "create_voucher_type"}
     if _is_po_creation_request(context):
         return {"get_product_master_data", "search_po_products", "preview_purchase_order", "create_purchase_order"}
+    if is_po_outstanding_request(context):
+        return {"search_outstanding_purchase_orders"}
     if _is_read_only_po_lookup(context):
         return {"search_purchase_orders"}
     supplier_action = _supplier_setup_action(context)
@@ -1932,6 +2367,55 @@ def _normalize_supplier_reference(value: str) -> str:
     return re.sub(r"[^\w]+", " ", value, flags=re.UNICODE).strip()
 
 
+def _resolve_short_po_supplier(query: str, suppliers: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, str]:
+    """Resolve a short supplier token only to one tenant GIS master row."""
+    normalized_query = _normalize_supplier_reference(query)
+    valid: list[dict[str, Any]] = []
+    for supplier in suppliers:
+        if not isinstance(supplier, dict):
+            continue
+        supplier_id = supplier.get("id")
+        if not isinstance(supplier_id, str) or not re.fullmatch(r"[a-fA-F0-9]{24}", supplier_id):
+            continue
+        name = next((supplier.get(key) for key in ("name", "organization", "supplier_name")
+                     if isinstance(supplier.get(key), str) and supplier.get(key).strip()), "")
+        if not name:
+            continue
+        row = {**supplier, "_resolved_name": name.strip()}
+        valid.append(row)
+    exact = [row for row in valid if any(
+        _normalize_supplier_reference(str(row.get(key) or "")) == normalized_query
+        for key in ("name", "organization", "supplier_name", "code")
+    )]
+    if len(exact) == 1:
+        return exact[0], "resolved"
+    if len(exact) > 1:
+        return None, "ambiguous"
+
+    # Allow natural short-name prefixes only when they identify one GIS row.
+    # Require at least three characters to avoid resolving broad fragments
+    # such as "ha" to an arbitrary supplier. Multi-word fragments can be
+    # prefixes of the corresponding supplier-name words ("ham jew" →
+    # "Hamilton Jewelry MFG"). GIS remains the source of candidate records.
+    query_tokens = normalized_query.split()
+    prefix = []
+    if len(normalized_query) >= 3 and all(len(token) >= 2 for token in query_tokens):
+        for row in valid:
+            matches = False
+            for key in ("name", "organization", "supplier_name", "code"):
+                candidate_tokens = _normalize_supplier_reference(str(row.get(key) or "")).split()
+                if (len(candidate_tokens) >= len(query_tokens)
+                        and all(candidate.startswith(query_token)
+                                for candidate, query_token in zip(candidate_tokens, query_tokens))):
+                    matches = True
+                    break
+            if matches:
+                prefix.append(row)
+    if len(prefix) == 1:
+        return prefix[0], "resolved"
+    return None, "ambiguous" if len(prefix) > 1 or len(valid) > 1 else "not_found"
+
+
 def _requested_gis_supplier(context: str, suppliers: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Resolve an explicitly named supplier only from the live GIS master rows."""
     normalized_context = f" {_normalize_supplier_reference(context)} "
@@ -1982,6 +2466,165 @@ def _requested_po_status(context: str) -> int | None:
     if re.search(r"\b(?:cancelled|canceled)\b|ยกเลิกแล้ว", normalized):
         return 0
     return None
+
+
+def _direct_compact_po_lookup(
+    tenant_id: str,
+    connection_data: dict[str, Any],
+    prompt: str,
+    available_names: set[str],
+    search_supports_lines: bool,
+    *,
+    simple_read_request: bool = False,
+) -> dict[str, Any] | None:
+    """Execute a recognized compact, read-only PO query directly against GIS.
+
+    These deterministic module queries do not need a Jev/model round trip. GIS
+    remains authoritative for supplier IDs, PO status, and all returned fields.
+    ``None`` means the prompt was not a compact PO form and should use the
+    normal procurement workflow.
+    """
+    if is_po_outstanding_request(prompt) or not (
+        is_bare_po_module_prompt(prompt) or expand_short_po_prompt(prompt) or simple_read_request
+    ):
+        return None
+
+    lang = language_of(prompt)
+    supplier_query = parse_short_po_supplier_query(prompt) or _requested_supplier_query(prompt)
+    supplier_names: dict[str, str] = {}
+    supplier_id: str | None = None
+    supplier_label = ""
+    if supplier_query:
+        supplier_tool = "search_suppliers" if "search_suppliers" in available_names else (
+            "get_product_master_data" if "get_product_master_data" in available_names else None
+        )
+        if not supplier_tool:
+            raise HTTPException(status_code=409, detail="required_gis_tools_not_approved")
+        supplier_arguments = (
+            {"query": supplier_query, "limit": 50, "offset": 0, "include_inactive": True}
+            if supplier_tool == "search_suppliers" else {"types": ["supplier"], "limit": 100}
+        )
+        supplier_lookup = _procurement_tool_result(tenant_id, connection_data, supplier_tool, supplier_arguments)
+        payload = supplier_lookup.get("result") if isinstance(supplier_lookup.get("result"), dict) else None
+        if supplier_lookup.get("success") is not True or not isinstance(payload, dict):
+            raise HTTPException(status_code=503, detail="gis_mcp_unavailable")
+        if supplier_tool == "search_suppliers":
+            suppliers = payload.get("suppliers")
+        else:
+            masters = payload.get("masters") if isinstance(payload.get("masters"), dict) else {}
+            suppliers = masters.get("supplier")
+        if not isinstance(suppliers, list):
+            raise HTTPException(status_code=503, detail="gis_mcp_unavailable")
+        resolved, resolution = _resolve_short_po_supplier(supplier_query, suppliers)
+        if not resolved:
+            supplier_total = payload.get("total")
+            if isinstance(supplier_total, int) and (supplier_total > len(suppliers) or supplier_total < len(suppliers)):
+                raise HTTPException(status_code=503, detail="gis_mcp_unavailable")
+            answer = (
+                f"No GIS supplier matched “{supplier_query}”." if resolution == "not_found" else
+                f"More than one GIS supplier may match “{supplier_query}”. Please use the full supplier name or code."
+            ) if lang == "en" else (
+                f"ไม่พบ Supplier ชื่อ {supplier_query} ใน GIS ค่ะ" if resolution == "not_found" else
+                f"พบ Supplier ที่อาจตรงกับ {supplier_query} มากกว่าหนึ่งรายการ กรุณาระบุชื่อเต็มหรือรหัส Supplier ค่ะ"
+            )
+            return {"answer": answer, "history": [], "pending_action": None, "model_used": False,
+                    "decision_used": False, "purchase_orders": []}
+        supplier_id = str(resolved["id"])
+        supplier_label = str(resolved.get("_resolved_name") or supplier_query)
+        for row in suppliers:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+                continue
+            label = row.get("name") or row.get("organization") or row.get("supplier_name")
+            if isinstance(label, str) and label.strip():
+                supplier_names[row["id"]] = label.strip()
+        supplier_names[supplier_id] = supplier_label
+
+    status = _requested_po_status(prompt)
+    po_number_match = re.search(r"\bPO-[A-Z0-9]+(?:-[A-Z0-9]+)*\b", prompt, re.I)
+    search_arguments: dict[str, Any] = {"limit": 20, "offset": 0}
+    if search_supports_lines:
+        search_arguments["include_lines"] = True
+    if supplier_id:
+        search_arguments["supplier_id"] = supplier_id
+    if status is not None:
+        search_arguments["status"] = status
+    if po_number_match:
+        search_arguments["query"] = po_number_match.group(0)
+    search = _procurement_tool_result(tenant_id, connection_data, "search_purchase_orders", search_arguments)
+    payload = search.get("result") if isinstance(search.get("result"), dict) else None
+    rows = payload.get("purchase_orders") if isinstance(payload, dict) else None
+    if search.get("success") is not True or not isinstance(rows, list):
+        raise HTTPException(status_code=503, detail="gis_mcp_unavailable")
+    total_value = payload.get("total")
+    if isinstance(total_value, int) and (total_value < len(rows) or (total_value > 0 and not rows)):
+        # A count that says records exist alongside an empty first page is not
+        # proof of "no data". Treat this inconsistent MCP payload as unavailable.
+        raise HTTPException(status_code=503, detail="gis_mcp_unavailable")
+
+    matching_rows: list[dict[str, Any]] = []
+    for row in rows[:20]:
+        if not isinstance(row, dict):
+            continue
+        order = row.get("purchase_order") if isinstance(row.get("purchase_order"), dict) else row
+        row_supplier_id = order.get("supplier_id") or row.get("supplier_id")
+        raw_status = order.get("status") or row.get("status")
+        status_code = raw_status.get("code") if isinstance(raw_status, dict) else raw_status
+        po_no = str(order.get("po_no") or row.get("po_no") or "")
+        if supplier_id and str(row_supplier_id or "").casefold() != supplier_id.casefold():
+            continue
+        if status is not None and str(status_code) != str(status):
+            continue
+        if po_number_match and po_no.casefold() != po_number_match.group(0).casefold():
+            continue
+        matching_rows.append(row)
+
+    display_orders: list[dict[str, Any]] = []
+    for row in matching_rows:
+        detail = row
+        row_lines = row.get("lines")
+        order = row.get("purchase_order") if isinstance(row.get("purchase_order"), dict) else row
+        if not isinstance(row_lines, list):
+            po_id = order.get("id") or row.get("id")
+            if "get_purchase_order" not in available_names or not isinstance(po_id, str):
+                raise HTTPException(status_code=503, detail="gis_mcp_unavailable")
+            details = _procurement_tool_result(tenant_id, connection_data, "get_purchase_order", {"po_order_id": po_id})
+            detail = details.get("result") if isinstance(details.get("result"), dict) else None
+            if details.get("success") is not True or not isinstance(detail, dict):
+                raise HTTPException(status_code=503, detail="gis_mcp_unavailable")
+        display = _po_display_record(detail, supplier_names)
+        if not display or not display.get("po_number"):
+            raise HTTPException(status_code=503, detail="gis_mcp_unavailable")
+        if supplier_label and not display.get("supplier_name"):
+            display["supplier_name"] = supplier_label
+        display_orders.append(display)
+
+    status_labels = {2: "pending approval", 3: "approved", 1: "completed", 0: "cancelled"}
+    status_label = status_labels.get(status, "")
+    if not display_orders:
+        if supplier_id:
+            answer = (
+                f"No {status_label + ' ' if status_label else ''}purchase orders were found for {supplier_label}."
+                if lang == "en" else
+                f"ไม่พบใบสั่งซื้อ{('สถานะ' + status_label + ' ') if status_label else ''}ของ {supplier_label} ค่ะ"
+            )
+        else:
+            answer = (
+                f"No {status_label + ' ' if status_label else ''}purchase orders were found."
+                if lang == "en" else
+                f"ไม่พบใบสั่งซื้อ{('สถานะ' + status_label + ' ') if status_label else ''}ค่ะ"
+            )
+        total = 0
+    else:
+        total = total_value if isinstance(total_value, int) and total_value >= len(display_orders) else len(display_orders)
+        answer = (
+            f"Found {total} {status_label + ' ' if status_label else ''}purchase order(s)"
+            f"{f' for {supplier_label}' if supplier_label else ''}; showing {len(display_orders)}."
+            if lang == "en" else
+            f"พบใบสั่งซื้อ{('สถานะ' + status_label + ' ') if status_label else ''}"
+            f"{('ของ ' + supplier_label) if supplier_label else ''} {total} รายการ แสดง {len(display_orders)} รายการค่ะ"
+        )
+    return {"answer": answer, "history": [], "pending_action": None, "model_used": False,
+            "decision_used": False, "purchase_orders": display_orders}
 
 
 def _procurement_clarification(prompt: str, history: list[dict[str, Any]], messages: list[dict[str, Any]]) -> str | None:
@@ -2559,6 +3202,7 @@ _BIRTHDAY_MONTHS = {
 def _parse_customer_birthday_prompt(message: str) -> dict[str, Any]:
     """Parse only bounded, explicit birthday/age filters; never infer arbitrary GIS filters."""
     prompt = " ".join(message.strip().split())
+    prompt = expand_short_birthday_prompt(prompt) or prompt
     lowered = prompt.casefold()
     if not re.search(r"birthday|birth\s*(?:date|year)|date\s+of\s+birth|year\s+of\s+birth|\bborn\b|\bage\b|how\s+old|วันเกิด|เกิดวันที่|เกิดเดือน|เกิดปี|อายุ", lowered):
         raise HTTPException(status_code=400, detail="customer_birthday_intent_required")
@@ -2577,10 +3221,27 @@ def _parse_customer_birthday_prompt(message: str) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="birthday_range_not_supported_yet")
     if re.search(r"\b(?:vip|group|branch|location|city|country|salesperson|store|outlet)\b|\bassigned\s+to\b|\b(?:older|younger)\s+than\b|\baged?\s+between\b|\bturning\s+\d+\b|\bwithout\s+(?:a\s+)?recorded\s+birthday\b|\b(?:born|birthdays?)\s+(?:before|after|between)\s+\d{4}\b|\bfrom\s+\d{4}\s+to\s+\d{4}\b|กี่คน|จำนวนลูกค้า|กลุ่มลูกค้า|สาขา|จังหวัด|ประเทศ|อายุระหว่าง|อายุมากกว่า|อายุน้อยกว่า", lowered) or location_phrase:
         raise HTTPException(status_code=400, detail="customer_birthday_filter_not_supported")
-    if re.search(r"\b(?:this|next|last)\s+week\b|\bthis\s+weekend\b|\bnext\s+\d+\s+days?\b|\bupcoming\b|สัปดาห์นี้|สัปดาห์หน้า|วันเกิดใกล้จะถึง", lowered):
+    upcoming_requested = bool(re.search(
+        r"\b(?:upcoming|coming\s+up)\s+(?:customer\s+)?birthdays?\b|"
+        r"\b(?:customer\s+)?birthdays?\s+(?:are\s+)?coming\s+up\b|"
+        r"\bbirthdays?\s+(?:from\s+)?this\s+month\s+(?:onward|onwards|and\s+up)\b|"
+        r"วันเกิด(?:ของ)?(?:ลูกค้า)?(?:ที่)?กำลังจะมาถึง|วันเกิด(?:ของ)?(?:ลูกค้า)?ตั้งแต่เดือนนี้|ลูกค้าที่มีวันเกิดตั้งแต่เดือนนี้",
+        lowered,
+    ))
+    if re.search(r"\b(?:this|next|last)\s+week\b|\bthis\s+weekend\b|\bnext\s+\d+\s+days?\b|สัปดาห์นี้|สัปดาห์หน้า", lowered):
         raise HTTPException(status_code=400, detail="birthday_range_not_supported_yet")
 
+    today = datetime.now(ZoneInfo("Asia/Bangkok")).date()
     result: dict[str, Any] = {"status": "active", "limit": 100, "offset": 0}
+    if upcoming_requested:
+        # The MCP applies this bounded rolling window and sorts each customer
+        # by their next birthday occurrence before paginating.
+        result.update(upcoming=True, horizon_days=366, as_of=today.isoformat())
+    if lowered == "birthday of born":
+        # The compact query “Born birthday” uses Born as a customer name.
+        # Preserve it instead of mistaking the name for the verb “born”.
+        result["query"] = "Born"
+        return result
     limit_match = re.search(r"\b(?:next|first|show|list)\s+(\d{1,3})\s+(?:upcoming\s+)?(?:customers?\s+)?birthdays?\b", lowered)
     if limit_match:
         result["limit"] = max(1, min(100, int(limit_match.group(1))))
@@ -2590,7 +3251,6 @@ def _parse_customer_birthday_prompt(message: str) -> dict[str, Any]:
     elif re.search(r"\ball\s+customers?\b|ลูกค้าทั้งหมด", lowered):
         result["status"] = "all"
 
-    today = datetime.now(ZoneInfo("Asia/Bangkok")).date()
     relative_day = None
     if re.search(r"\btoday\b|วันนี้", lowered):
         relative_day = today
@@ -2669,7 +3329,7 @@ def _parse_customer_birthday_prompt(message: str) -> dict[str, Any]:
             if year > today.year:
                 raise HTTPException(status_code=400, detail="birth_year_invalid")
             result["birth_year"] = year
-        if not result.get("birthday_month") and not result.get("birth_year"):
+        if not result.get("birthday_month") and not result.get("birth_year") and not upcoming_requested:
             if re.search(r"\b(?:this|next|current)\s+month\b|\bthe\s+current\s+month\b|เดือนนี้|เดือนหน้า", lowered):
                 current_month = datetime.now(ZoneInfo("Asia/Bangkok")).date().month
                 next_month = bool(re.search(r"\bnext\s+month\b|เดือนหน้า", lowered))
@@ -2700,8 +3360,14 @@ def _parse_customer_birthday_prompt(message: str) -> dict[str, Any]:
                 result["query"] = candidate
                 break
 
-    if not any(key in result for key in ("query", "birthday_month", "birth_year")):
+    if not any(key in result for key in ("query", "birthday_month", "birth_year", "upcoming")):
         raise HTTPException(status_code=400, detail="customer_birthday_filter_required")
+    # An explicit month/year/date is an exact filter. Only bare upcoming
+    # requests use the rolling birthday window; never send conflicting filters.
+    if result.get("birthday_month") is not None or result.get("birth_year") is not None:
+        result.pop("upcoming", None)
+        result.pop("horizon_days", None)
+        result.pop("as_of", None)
     if result.get("birthday_day") is not None and result.get("birthday_month") is None:
         raise HTTPException(status_code=400, detail="birthday_date_ambiguous")
     return result
@@ -2722,6 +3388,14 @@ def customer_birthday_lookup(request: CustomerBirthdayLookupRequest) -> dict[str
     tenant_id = str(request.tenant_id)
     filters = _parse_customer_birthday_prompt(request.message)
     connection = request.mcp_connection.model_dump()
+    authorization = authorize_gis_module_view(tenant_id, connection, "Customer")
+    if authorization is None:
+        logger.warning(json.dumps({"event": "customer_birthday_module_authorization_unavailable",
+                                   "tenant_id": tenant_id, "correlation_id": request.correlation_id,
+                                   "module": "Customer"}))
+        raise HTTPException(status_code=503, detail="gis_module_authorization_unavailable")
+    if not authorization:
+        raise HTTPException(status_code=403, detail="gis_module_view_required")
     try:
         specs = list_approved_mcp_tool_specs(connection, {"search_customers"})
     except Exception as error:
@@ -2733,7 +3407,7 @@ def customer_birthday_lookup(request: CustomerBirthdayLookupRequest) -> dict[str
         raise HTTPException(status_code=409, detail="customer_search_tool_not_approved")
 
     allowed_filters = {key: value for key, value in filters.items()
-                       if key in {"query", "birthday_month", "birthday_day", "birth_year", "status", "limit", "offset"}}
+                       if key in {"query", "birthday_month", "birthday_day", "birth_year", "upcoming", "horizon_days", "as_of", "status", "limit", "offset"}}
     lookup = call_approved_mcp_tool(tenant_id, connection, "search_customers", allowed_filters, {"search_customers"})
     if not lookup.get("success") or not isinstance(lookup.get("result"), dict):
         raise HTTPException(status_code=502, detail="customer_search_failed")
@@ -2751,6 +3425,9 @@ def customer_birthday_lookup(request: CustomerBirthdayLookupRequest) -> dict[str
         safe_customers.append({
             "name": str(row.get("name") or "")[:200],
             "date_of_birth": {key: dob[key] for key in ("day", "month", "year") if isinstance(dob.get(key), int)} if dob else None,
+            "next_birthday": (row.get("next_birthday")[:10]
+                              if filters.get("upcoming") and isinstance(row.get("next_birthday"), str)
+                              and re.fullmatch(r"\d{4}-\d{2}-\d{2}", row.get("next_birthday")[:10]) else None),
             "age": _customer_age(dob, today),
             "email": str(row.get("email") or "")[:200] or None,
             "phone": str(row.get("phone") or row.get("mobile") or "")[:60] or None,
@@ -2766,7 +3443,8 @@ def customer_birthday_lookup(request: CustomerBirthdayLookupRequest) -> dict[str
         "filters": {key: value for key, value in filters.items() if key != "offset"},
     }
     logger.info(json.dumps({"event": "customer_birthday_lookup_completed", "tenant_id": tenant_id,
-                            "correlation_id": request.correlation_id, "filter_kind": "name" if "query" in filters else "birthday",
+                            "correlation_id": request.correlation_id,
+                            "filter_kind": "name" if "query" in filters else "upcoming" if filters.get("upcoming") else "birthday",
                             "result_count": len(safe_customers), "has_more": result["has_more"]}))
     return {"success": True, "data": result, "correlation_id": request.correlation_id}
 
@@ -2775,10 +3453,18 @@ def customer_birthday_lookup(request: CustomerBirthdayLookupRequest) -> dict[str
 def procurement_assistant(request: ProcurementAssistantRequest) -> dict[str, Any]:
     tenant_id = str(request.tenant_id)
     prompt = clean_text(request.message, 1500)
+    if is_explicit_po_approval_request(prompt):
+        raise HTTPException(status_code=409, detail="po_approval_must_be_completed_in_gis")
+    prompt = expand_short_po_prompt(prompt) or prompt
     document_context = request.document_context.strip() if isinstance(request.document_context, str) else ""
     if document_context and not request.document_analysis_consented:
         raise HTTPException(status_code=403, detail="document_model_consent_required")
     connection_data = request.mcp_connection.model_dump()
+    authorization = authorize_gis_module_view(tenant_id, connection_data, "Inventory")
+    if authorization is None:
+        raise HTTPException(status_code=503, detail="gis_module_authorization_unavailable")
+    if not authorization:
+        raise HTTPException(status_code=403, detail="gis_module_view_required")
     try:
         available_specs = list_approved_mcp_tool_specs(connection_data, PROCUREMENT_TOOL_NAMES | PROCUREMENT_MUTATION_TOOLS)
     except Exception as error:
@@ -2808,7 +3494,8 @@ def procurement_assistant(request: ProcurementAssistantRequest) -> dict[str, Any
     search_properties = search_schema.get("properties", {}) if isinstance(search_schema, dict) else {}
     search_supports_lines = isinstance(search_properties, dict) and "include_lines" in search_properties
     if is_po_lookup:
-        if not ({"search_suppliers", "get_product_master_data"} & available_names):
+        requested_supplier_query = parse_short_po_supplier_query(request.message) or _requested_supplier_query(request_context)
+        if requested_supplier_query and not ({"search_suppliers", "get_product_master_data"} & available_names):
             missing.append("search_suppliers or get_product_master_data")
         if not search_supports_lines and "get_purchase_order" not in available_names:
             missing.append("get_purchase_order")
@@ -2825,6 +3512,35 @@ def procurement_assistant(request: ProcurementAssistantRequest) -> dict[str, Any
             if isinstance(search_properties, dict) and isinstance(search_properties.get("status"), dict)
             and isinstance(search_properties.get("status", {}).get("enum"), list) else [],
         }))
+    # Recognized compact read-only PO prompts have a deterministic GIS path.
+    # Skip Jev/provider calls here: they add latency and can fail even when GIS
+    # already has the requested records. Writes, free-form analysis, and
+    # conversation follow-ups continue through the normal procurement flow.
+    simple_po_read = (
+        not request.history
+        and _is_read_only_po_lookup(request.message)
+        and bool(re.search(
+            r"\b(?:search|find|show|list|check|display|view|get|lookup)\b|ค้นหา|ค้น|แสดง|ดู|ตรวจ",
+            request.message, re.I,
+        ))
+        and not bool(re.search(
+            r"\b(?:how\s+many|count|calculate|sum|average|filter|compare|under|below|less\s+than|"
+            r"more\s+than|above|greater\s+than|sort\s+by|group\s+by)\b|"
+            r"น้อยกว่า|มากกว่า|ต่ำกว่า|สูงกว่า|คำนวณ|เปรียบเทียบ|กรอง",
+            request.message, re.I,
+        ))
+    )
+    if not document_context and (
+        is_bare_po_module_prompt(request.message)
+        or expand_short_po_prompt(request.message)
+        or simple_po_read
+    ):
+        direct_result = _direct_compact_po_lookup(
+            tenant_id, connection_data, request.message, available_names, search_supports_lines,
+            simple_read_request=simple_po_read,
+        )
+        if direct_result is not None:
+            return direct_result
     candidates = [item.model_dump() for item in request.provider_candidates]
     try:
         skill_registry = get_base_skills()
@@ -3708,27 +4424,111 @@ def ready() -> Any:
 @app.post("/internal/v1/chat", dependencies=[Depends(verify_internal_request)])
 def chat(request: ChatRequest) -> dict[str, Any]:
     tenant_id = str(request.tenant_id)
-    message = clean_text(request.message, 500)
+    original_message = clean_text(request.message, 500)
+    message = original_message
     if not message:
         raise HTTPException(status_code=400, detail="empty_message")
+    message = normalize_compact_product_query(message)
+    lang = language_of(message)
+    approval_target = parse_approve_po_target(message)
+    if approval_target:
+        answer = {
+            "th": (f"ต้องการอนุมัติ PO “{approval_target}” ใน GIS หรือให้ FaroAI แสดงรายละเอียด PO นี้คะ? "
+                   "FaroAI แสดงข้อมูลได้ แต่การอนุมัติต้องทำใน GIS เอง หากต้องการดู ให้พิมพ์ "
+                   f"“view PO {approval_target}” ค่ะ"),
+            "en": (f"Do you want to approve PO “{approval_target}” in GIS, or have FaroAI show its details? "
+                   "FaroAI can show PO records, but approval must be completed in GIS. "
+                   f"Reply “view PO {approval_target}” to see it."),
+            "fr": (f"Souhaitez-vous approuver le PO « {approval_target} » dans GIS ou afficher ses détails avec FaroAI ? "
+                   "FaroAI peut afficher les commandes, mais l’approbation doit être faite dans GIS. "
+                   f"Répondez « view PO {approval_target} » pour l’afficher."),
+        }[lang]
+        return {"answer": answer, "products": [], "purchase_orders": None, "search": None,
+                "intent": "clarification", "sources": [], "suggestions": [],
+                "prompt_suggestions": [], "ai": False, "decision_used": False,
+                "learning_candidate_recorded": False}
+    approval_help_target = parse_po_approval_help_target(message)
+    if approval_help_target:
+        answer = {
+            "th": (f"การอนุมัติ PO “{approval_help_target}” ต้องทำจากหน้า PO ใน GIS โดยผู้ใช้ที่มีสิทธิ์อนุมัติ "
+                   "FaroAI ช่วยค้นและแสดง PO ได้ แต่จะไม่เปลี่ยนสถานะการอนุมัติค่ะ"),
+            "en": (f"To approve PO “{approval_help_target}”, open it in GIS and use an account with approval permission. "
+                   "FaroAI can retrieve and display the PO, but it will not change the approval status."),
+            "fr": (f"Pour approuver le PO « {approval_help_target} », ouvrez-le dans GIS avec un compte autorisé. "
+                   "FaroAI peut l’afficher, mais ne modifiera pas son statut."),
+        }[lang]
+        return {"answer": answer, "products": [], "purchase_orders": None, "search": None,
+                "intent": "clarification", "sources": [], "suggestions": [],
+                "prompt_suggestions": [], "ai": False, "decision_used": False,
+                "learning_candidate_recorded": False}
     image_bytes = _decode_search_image(request)
     eligible_candidates = request.provider_candidates
     if image_bytes is not None:
         eligible_candidates = [item for item in request.provider_candidates if _image_model_is_eligible(item)]
-        if not eligible_candidates:
-            raise HTTPException(status_code=409, detail="paid_image_model_not_configured")
-    lang = language_of(message)
     requested_catalog_query = request.state.get("discovery_query")
     catalog_query = clean_text(
         requested_catalog_query if isinstance(requested_catalog_query, str) and len(requested_catalog_query) <= 500
         else message,
         500,
     ) or "jewelry"
-    sources = available_mcp_sources(tenant_id) + [
+    tenant_runtime_sources = [
         {"id": str(item.source_id), "integration_key": item.integration_key, "name": item.name, "mode": "live", "allowed_tools": item.allowed_tools,
-         "endpoint_url": item.endpoint_url, "api_key": item.api_key, "auth_method": item.auth_method}
+         "endpoint_url": item.endpoint_url, "api_key": item.api_key, "auth_method": item.auth_method,
+         "actor_context": item.actor_context}
         for item in request.mcp_connections
     ]
+    runtime_gis_tools = set().union(*(
+        set(source.get("allowed_tools") or []) for source in tenant_runtime_sources
+        if source.get("integration_key") == "gis"
+    ))
+    legacy_sources = available_mcp_sources(tenant_id)
+    # Legacy mcp_sources records contain approval metadata and a secret reference,
+    # but no usable live credential. When the tenant has the actual GIS MCP
+    # connection, do not let a legacy Product source duplicate or shadow it.
+    legacy_sources = [source for source in legacy_sources
+                      if not ("search_products" in (source.get("allowed_tools") or [])
+                              and "search_products" in runtime_gis_tools)]
+    sources = legacy_sources + tenant_runtime_sources
+    if "gis:sales_reports:read" not in request.scopes:
+        for source in sources:
+            source["allowed_tools"] = [tool for tool in source.get("allowed_tools", []) if tool != "get_sales_report"]
+    mcp_sources = sources
+    image_query_used = False
+    image_query_model_id = None
+    image_query_candidates: list[dict[str, Any]] = []
+    image_query_source = None
+    preauthorized_module = None
+    if image_bytes is not None and request.image_query_credit_reserved:
+        product_sources = [source for source in sources
+                           if source.get("integration_key") == "gis"
+                           and "search_products" in (source.get("allowed_tools") or [])]
+        if len(product_sources) == 1:
+            image_query_source = product_sources[0]
+            if image_query_source.get("actor_context"):
+                image_authorized = authorize_gis_module_view(tenant_id, image_query_source, "Product")
+                if image_authorized is None:
+                    raise HTTPException(status_code=503, detail="gis_module_authorization_unavailable")
+                if not image_authorized:
+                    raise HTTPException(status_code=403, detail="gis_module_view_required")
+                preauthorized_module = "Product"
+            selected_image_models = _tenant_product_image_models(tenant_id)
+            if selected_image_models:
+                image_query_model_id, image_query_tag_model_id = selected_image_models
+                query_vector = _embed_product_search_image(
+                    tenant_id, image_query_model_id, request.image_media_type or "image/jpeg", image_bytes,
+                )
+                if query_vector is not None:
+                    image_query_used = True
+                    try:
+                        image_query_candidates = _product_image_candidates(
+                            tenant_id, image_query_model_id, image_query_tag_model_id, query_vector,
+                        )
+                    except Exception as error:
+                        logger.warning(json.dumps({"event": "product_image_vector_search_failed", "tenant_id": tenant_id,
+                                                   "error_type": type(error).__name__}))
+                        raise HTTPException(status_code=502, detail="image_embedding_failed_after_dispatch") from None
+    if image_bytes is not None and not image_query_used and not eligible_candidates:
+        raise HTTPException(status_code=409, detail="paid_image_model_not_configured")
     selected_preferences = discovery_preference_text(request.state)
     selected_facets = _selected_discovery_facets(request.state)
     prompt_exclusions = re.findall(
@@ -3747,19 +4547,294 @@ def chat(request: ChatRequest) -> dict[str, Any]:
                 "fr": "Quelle pierre précieuse souhaitez-vous éviter ? Indiquez son nom dans la recherche, puis réessayez.",
                 "en": "Which gemstone would you like to avoid? Enter its name in the search prompt and try again.",
             }[lang],
-            "products": [], "search": {"resultCount": 0, "filters": request.state},
+            "products": [], "search": None,
             "intent": "product", "sources": [], "suggestions": [], "ai": False,
             "decision_used": False, "learning_candidate_recorded": False,
         }
+    # Catch compact typos/unknown module shorthands (e.g. "op") before a Jev
+    # intent call. Suggestions come from the implemented capability catalog;
+    # execution still checks tenant tool grants and GIS actor permissions.
+    # Natural-language requests and recognized short forms keep their routes.
+    compact_known = (
+        is_bare_po_module_prompt(message)
+        or bool(expand_short_po_prompt(message))
+        or parse_compact_po_list_status(message)[0]
+        or is_po_outstanding_request(message)
+        or detect_sales_report_type(message) is not None
+        or is_sales_overview_prompt(message)
+        or parse_exchange_prompt(message) is not None
+        or bool(expand_short_birthday_prompt(message))
+        or is_product_discovery_query(message)
+        or bool(re.search(
+            r"\b(?:find|search|show|list|get|look|recommend|need|want|ring|rings|necklace|necklaces|earrings|bracelet|bracelets|pendant|pendants|jewelry|jewellery|purchase)\b"
+            r"|ค้น|หา|แสดง|รายการ|ราคา|แหวน|สร้อย|ต่างหู|กำไล|จี้|ลูกค้า|วันเกิด|ยอดขาย|สต็อก|รายงาน",
+            message, re.I,
+        ))
+    )
+    # An unfamiliar compact product phrase may match this tenant's catalog or
+    # visual tags. Let GIS/Qdrant check it before displaying module suggestions.
+    catalog_probe = (
+        not compact_known and is_compact_catalog_probe(message)
+        and sum("search_products" in (source.get("allowed_tools") or []) for source in sources) == 1
+    )
+    if image_bytes is None and not compact_known and not catalog_probe and len(message.split()) <= 3:
+        prompt_choices = suggest_prompts(message, sources, request.scopes)
+        if prompt_choices:
+            return {
+                "answer": "I couldn't match that prompt to an available search. Did you mean one of these?",
+                "products": [], "search": None,
+                "intent": "prompt_suggestions", "sources": [], "suggestions": [],
+                "prompt_suggestions": prompt_choices, "ai": False,
+                "decision_used": False, "learning_candidate_recorded": False,
+            }
     route_message = clean_text(". ".join(part for part in (
         message,
         f"Selected shopping preferences: {selected_preferences}" if selected_preferences else "",
         "[A jewelry reference image is attached; use a paid image-capable model and search for visually similar catalog products.]" if image_bytes is not None else "",
     ) if part), 900)
-    route = choose_route(
-        tenant_id, route_message, sources, [item.model_dump() for item in eligible_candidates],
-        request.decision_api_key,
-    )
+    if (is_bare_po_module_prompt(message) or expand_short_po_prompt(message)
+            or parse_compact_po_list_status(message)[0]
+            or is_po_outstanding_request(message) or (not request.history and is_simple_po_read_prompt(message))):
+        # Previous shopping-chip selections must not alter an explicit PO module shortcut.
+        route_message = message
+    if parse_exchange_prompt(message) is not None:
+        # Keep explicit Exchange searches separate from shopping preferences and
+        # Jev classification; Exchange is a GIS transaction lookup.
+        route_message = message
+    raw_page_report_type = request.state.get("sales_report_type")
+    raw_page_number = request.state.get("sales_report_page")
+    requested_sales_page_type = None
+    requested_sales_page = None
+    if (isinstance(raw_page_report_type, str) and raw_page_report_type in REPORT_TYPES
+            and isinstance(raw_page_number, int) and not isinstance(raw_page_number, bool)
+            and 1 <= raw_page_number <= 10000
+            and (is_sales_overview_prompt(message)
+                 or detect_sales_report_type(message) == raw_page_report_type)):
+        requested_sales_page_type = raw_page_report_type
+        requested_sales_page = raw_page_number
+    sales_report_prompt = message
+    raw_sales_report_prompt = request.state.get("sales_report_prompt")
+    if isinstance(raw_sales_report_prompt, str) and len(raw_sales_report_prompt) <= 500:
+        if (is_sales_overview_prompt(raw_sales_report_prompt)
+                or detect_sales_report_type(raw_sales_report_prompt) == requested_sales_page_type):
+            sales_report_prompt = raw_sales_report_prompt
+    if is_sales_overview_prompt(message) or requested_sales_page_type:
+        # Shopping preference chips must not turn a report shortcut into a
+        # different intent, and the GIS permission check must run before MCP.
+        route_message = message
+    required_module = gis_view_module_for_prompt(route_message)
+    if is_sales_overview_prompt(route_message) or requested_sales_page_type:
+        required_module = "Analytical_reports"
+    image_query_skus: list[str] = []
+    for item in image_query_candidates:
+        sku = item.get("sku")
+        if not isinstance(sku, str) or not sku.strip() or sku in image_query_skus:
+            continue
+        if len(" ".join([*image_query_skus, sku.strip()])) > 180:
+            continue
+        image_query_skus.append(sku.strip())
+        if len(image_query_skus) >= 8:
+            break
+    if image_query_used and image_query_source:
+        route = {
+            "intent": "live", "source_id": str(image_query_source.get("id") or image_query_source.get("source_id")),
+            "tool": "search_products", "search_query": " ".join(image_query_skus),
+            "search_filters": {}, "candidate_id": None, "decision_used": False,
+        }
+    else:
+        route = choose_route(
+            tenant_id, route_message, sources, [item.model_dump() for item in eligible_candidates],
+            request.decision_api_key,
+            catalog_probe=catalog_probe,
+            forced_sales_report_type=requested_sales_page_type,
+        )
+    if required_module:
+        gis_source = next((source for source in sources
+                           if str(source.get("id") or source.get("source_id")) == route.get("source_id")
+                           and source.get("integration_key") == "gis"), None)
+        if not gis_source:
+            gis_source = next((source for source in sources if source.get("integration_key") == "gis"), None)
+        if not gis_source:
+            raise HTTPException(status_code=503, detail="gis_module_authorization_unavailable")
+        # A standalone FaroAI session has no GIS browser assertion. Its tenant
+        # MCP credential may serve a read-only product search, because GIS also
+        # binds the request to the signed tenant/org context and FaroAI checks
+        # the exact tenant-approved tool in call_approved_mcp_tool. Do not let
+        # this bypass product writes or any other module's View check.
+        actorless_product_search = (
+            required_module == "Product"
+            and not gis_source.get("actor_context")
+            and route.get("intent") == "live"
+            and route.get("tool") == "search_products"
+            and "search_products" in (gis_source.get("allowed_tools") or [])
+        )
+        if preauthorized_module != required_module and not actorless_product_search:
+            authorization = authorize_gis_module_view(tenant_id, gis_source, required_module)
+            if authorization is None:
+                raise HTTPException(status_code=503, detail="gis_module_authorization_unavailable")
+            if not authorization:
+                raise HTTPException(status_code=403, detail="gis_module_view_required")
+    if route.get("intent") == "po_outstanding_unavailable":
+        answer = {
+            "th": "การค้น PO Outstanding ต้องเปิดใช้เครื่องมือ GIS search_outstanding_purchase_orders สำหรับ tenant นี้ก่อนค่ะ",
+            "en": "PO Outstanding is a read-only GIS lookup, but this tenant’s MCP connection does not yet expose the required search_outstanding_purchase_orders tool.",
+            "fr": "La recherche des commandes fournisseurs en attente nécessite l’outil GIS search_outstanding_purchase_orders dans cette connexion MCP.",
+        }[lang]
+        return {"answer": answer, "products": [], "search": None,
+                "intent": "live", "sources": [], "suggestions": [], "ai": False,
+                "decision_used": False, "learning_candidate_recorded": False}
+    if route.get("intent") == "po_read_unavailable":
+        answer = {
+            "th": "การค้นรายการ PO ต้องเปิดใช้เครื่องมือ GIS search_purchase_orders สำหรับ tenant นี้ก่อนค่ะ",
+            "en": "The PO list requires the GIS search_purchase_orders tool to be enabled for this tenant.",
+            "fr": "La liste des commandes nécessite l’outil GIS search_purchase_orders pour ce tenant.",
+        }[lang]
+        return {"answer": answer, "products": [], "purchase_orders": None,
+                "search": None, "intent": "live",
+                "sources": [], "suggestions": [], "ai": False,
+                "decision_used": False, "learning_candidate_recorded": False}
+    if route.get("intent") == "sales_report_unavailable":
+        answer = {
+            "th": "ยังเรียกรายงานยอดขายจาก GIS ไม่ได้ กรุณาตรวจ scope gis:sales_reports:read ของ app credential, การอนุมัติเครื่องมือ get_sales_report และสิทธิ Sales Reports View ของผู้ใช้ GIS",
+            "en": "This GIS sales report is unavailable. Check the tenant app credential scope gis:sales_reports:read, approval for get_sales_report, and the signed-in GIS user's Sales Reports View permission.",
+            "fr": "Ce rapport GIS est indisponible. Vérifiez le scope gis:sales_reports:read de l’identifiant de l’application du tenant, l’approbation de get_sales_report et le droit Sales Reports View de l’utilisateur GIS.",
+        }[lang]
+        return {"answer": answer, "products": [], "sales_report": None,
+                "search": None, "intent": "live", "sources": [], "suggestions": [],
+                "ai": False, "decision_used": False, "learning_candidate_recorded": False}
+    if route.get("intent") in {"exchange_unavailable", "exchange_unsupported"}:
+        answer = {
+            "th": (
+                "การค้น Exchange นี้ใช้ตัวกรองที่ GIS ยังไม่รองรับ รายการที่ค้นได้ตอนนี้ใช้ช่วงวันที่หรือเลขที่ Exchange ได้ค่ะ"
+                if route.get("intent") == "exchange_unsupported" else
+                "ยังค้นรายการ Exchange ไม่ได้ กรุณาเปิดใช้เครื่องมือ search_exchange_transactions ใน MCP connection ของ tenant นี้ก่อนค่ะ"
+            ),
+            "en": (
+                "This Exchange request uses a filter GIS does not currently support. Exchange lookups can currently be filtered by date range or Exchange number."
+                if route.get("intent") == "exchange_unsupported" else
+                "FaroAI cannot search Exchange records because this tenant's GIS MCP connection does not approve search_exchange_transactions yet."
+            ),
+            "fr": (
+                "Ce filtre Exchange n’est pas encore pris en charge par GIS. La recherche fonctionne actuellement par période ou numéro Exchange."
+                if route.get("intent") == "exchange_unsupported" else
+                "La recherche Exchange est indisponible car la connexion MCP GIS de ce tenant n’approuve pas search_exchange_transactions."
+            ),
+        }[lang]
+        return {"answer": answer, "products": [], "exchange_transactions": None,
+                "search": None, "intent": "live", "sources": [], "suggestions": [],
+                "prompt_suggestions": [], "ai": False, "decision_used": False,
+                "learning_candidate_recorded": False}
+    if route.get("intent") == "po_supplier_read_unavailable":
+        answer = {
+            "th": "การค้น PO ด้วยชื่อ Supplier ต้องเปิดใช้ search_suppliers และ search_purchase_orders ให้ tenant นี้ก่อนค่ะ",
+            "en": "A supplier-specific PO lookup requires both search_suppliers and search_purchase_orders to be enabled for this tenant.",
+            "fr": "La recherche de commandes par fournisseur nécessite les outils search_suppliers et search_purchase_orders pour ce tenant.",
+        }[lang]
+        return {"answer": answer, "products": [], "purchase_orders": None,
+                "search": None, "intent": "live",
+                "sources": [], "suggestions": [], "ai": False,
+                "decision_used": False, "learning_candidate_recorded": False}
+    if route.get("intent") == "po_supplier_read":
+        source = next((item for item in sources if str(item.get("id") or item.get("source_id")) == route.get("source_id")), None)
+        supplier_query = str(route.get("supplier_query") or "")[:120]
+        supplier_lookup = call_approved_mcp_tool(
+            tenant_id, source or {}, "search_suppliers",
+            {"query": supplier_query, "limit": 25, "offset": 0, "include_inactive": True},
+            PROCUREMENT_TOOL_NAMES,
+        ) if source and supplier_query else {"success": False}
+        supplier_payload = supplier_lookup.get("result") if supplier_lookup.get("success") else None
+        suppliers = supplier_payload.get("suppliers") if isinstance(supplier_payload, dict) else None
+        if not isinstance(suppliers, list):
+            answer = {
+                "th": "GIS ตรวจสอบ Supplier ไม่สำเร็จ จึงยังยืนยันไม่ได้ว่ามีข้อมูลหรือไม่ กรุณาลองอีกครั้งค่ะ",
+                "en": "GIS supplier lookup failed, so FaroAI cannot confirm whether a matching supplier or PO exists. Please try again.",
+                "fr": "La recherche du fournisseur dans GIS a échoué. Réessayez pour vérifier les données.",
+            }[lang]
+            return {"answer": answer, "products": [], "purchase_orders": None,
+                    "search": None, "intent": "live",
+                    "sources": ([{"label": clean_text(str(source.get("name", "GIS")), 120), "kind": "mcp"}]
+                                if source else []),
+                    "suggestions": [], "ai": False, "decision_used": False,
+                    "learning_candidate_recorded": False}
+        resolved_supplier, resolution = _resolve_short_po_supplier(supplier_query, suppliers)
+        if not resolved_supplier:
+            supplier_total = supplier_payload.get("total") if isinstance(supplier_payload, dict) else None
+            if isinstance(supplier_total, int) and (supplier_total > len(suppliers) or supplier_total < len(suppliers)):
+                answer = {
+                    "th": "GIS ส่งรายชื่อ Supplier มาไม่ครบ จึงยังยืนยันผลค้นหาไม่ได้ กรุณาลองอีกครั้งค่ะ",
+                    "en": "GIS returned an incomplete supplier list, so FaroAI cannot safely confirm a match. Please try again.",
+                    "fr": "GIS a renvoyé une liste de fournisseurs incomplète. Réessayez pour confirmer le résultat.",
+                }[lang]
+                return {"answer": answer, "products": [], "purchase_orders": None,
+                        "search": None, "intent": "live",
+                        "sources": ([{"label": clean_text(str(source.get("name", "GIS")), 120), "kind": "mcp"}]
+                                    if source else []),
+                        "suggestions": [], "ai": False, "decision_used": False,
+                        "learning_candidate_recorded": False}
+            answer = {
+                "th": (f"ไม่พบ Supplier ชื่อ {supplier_query} ใน GIS ค่ะ" if resolution == "not_found"
+                       else f"พบ Supplier ที่อาจตรงกับ {supplier_query} มากกว่าหนึ่งรายการ กรุณาพิมพ์ชื่อเต็มหรือรหัส Supplier ค่ะ"),
+                "en": (f"No GIS supplier matched “{supplier_query}”." if resolution == "not_found"
+                       else f"More than one GIS supplier may match “{supplier_query}”. Please enter the full supplier name or code."),
+                "fr": (f"Aucun fournisseur GIS ne correspond à « {supplier_query} »." if resolution == "not_found"
+                       else f"Plusieurs fournisseurs GIS peuvent correspondre à « {supplier_query} ». Indiquez le nom complet ou le code."),
+            }[lang]
+            return {"answer": answer, "products": [], "purchase_orders": None,
+                    "search": None, "intent": "live",
+                    "sources": ([{"label": clean_text(str(source.get("name", "GIS")), 120), "kind": "mcp"}]
+                                if source else []),
+                    "suggestions": [], "ai": False, "decision_used": False,
+                    "learning_candidate_recorded": False}
+        search_arguments: dict[str, Any] = {
+            "supplier_id": resolved_supplier["id"], "limit": 20, "offset": 0, "include_lines": True,
+        }
+        if route.get("supplier_status"):
+            search_arguments["status"] = route["supplier_status"]
+        po_lookup = call_approved_mcp_tool(
+            tenant_id, source or {}, "search_purchase_orders", search_arguments, PROCUREMENT_TOOL_NAMES,
+        ) if source else {"success": False}
+        po_payload = po_lookup.get("result") if po_lookup.get("success") else None
+        raw_rows = po_payload.get("purchase_orders") if isinstance(po_payload, dict) else None
+        if not isinstance(raw_rows, list):
+            answer = {
+                "th": "GIS ยังดึงรายการ PO ของ Supplier นี้ไม่สำเร็จ กรุณาตรวจสิทธิ์ Inventory View และสิทธิ์เครื่องมือ MCP ค่ะ",
+                "en": "GIS could not retrieve this supplier’s purchase orders. Check Inventory View permission and MCP tool approval.",
+                "fr": "GIS n’a pas pu récupérer les commandes de ce fournisseur. Vérifiez le droit Inventory View et l’approbation MCP.",
+            }[lang]
+            return {"answer": answer, "products": [], "purchase_orders": None,
+                    "search": None, "intent": "live",
+                    "sources": ([{"label": clean_text(str(source.get("name", "GIS")), 120), "kind": "mcp"}]
+                                if source else []),
+                    "suggestions": [], "prompt_suggestions": [], "ai": False,
+                    "decision_used": False, "learning_candidate_recorded": False}
+        elif isinstance(po_payload.get("total"), int) and (
+            po_payload["total"] < len(raw_rows) or (po_payload["total"] > 0 and not raw_rows)
+        ):
+            answer = {
+                "th": "GIS ตอบจำนวน PO ไม่ตรงกับรายการที่ส่งมา จึงยังยืนยันได้ไม่ปลอดภัย กรุณาลองอีกครั้งค่ะ",
+                "en": "GIS returned an inconsistent PO count and result list, so FaroAI cannot confirm whether matching records exist. Please try again.",
+                "fr": "GIS a renvoyé un nombre de commandes incohérent avec la liste. Réessayez pour confirmer les données.",
+            }[lang]
+            return {"answer": answer, "products": [], "purchase_orders": None,
+                    "search": None, "intent": "live",
+                    "sources": ([{"label": clean_text(str(source.get("name", "GIS")), 120), "kind": "mcp"}]
+                                if source else []),
+                    "suggestions": [], "prompt_suggestions": [], "ai": False,
+                    "decision_used": False, "learning_candidate_recorded": False}
+        else:
+            bounded_rows = [row for row in raw_rows[:20] if isinstance(row, dict)]
+            total = po_payload.get("total") if isinstance(po_payload.get("total"), int) else len(bounded_rows)
+            orders = {"total": total, "rows": bounded_rows}
+            answer = ((f"Found {total} purchase order(s) for {resolved_supplier['_resolved_name']}." if lang == "en"
+                       else f"พบใบสั่งซื้อ {total} รายการของ {resolved_supplier['_resolved_name']} ค่ะ") if bounded_rows else
+                      (f"No purchase orders were found for {resolved_supplier['_resolved_name']}." if lang == "en"
+                       else f"ไม่พบใบสั่งซื้อของ {resolved_supplier['_resolved_name']} ค่ะ"))
+        return {"answer": answer, "products": [], "purchase_orders": orders,
+                "search": {"resultCount": len(orders["rows"]), "filters": request.state}, "intent": "live",
+                "sources": ([{"label": clean_text(str(source.get("name", "GIS")), 120), "kind": "mcp"}]
+                            if source else []),
+                "suggestions": [], "prompt_suggestions": [], "ai": False, "decision_used": False,
+                "learning_candidate_recorded": False}
     try:
         selected_skill_id = eligible_chat_skill(route)
     except (OSError, SkillRegistryError):
@@ -3776,9 +4851,9 @@ def chat(request: ChatRequest) -> dict[str, Any]:
             logger.warning(json.dumps({"event": "base_skill_unavailable", "skill_id": expected}))
             return None, ""
     selected_candidate = next((item for item in eligible_candidates if item.candidate_id == route.get("candidate_id")), None)
-    if image_bytes is not None and selected_candidate is None:
+    if image_bytes is not None and selected_candidate is None and not image_query_used:
         raise HTTPException(status_code=503, detail="jev_image_model_decision_unavailable")
-    visual_hint = describe_image_for_search(selected_candidate, message, image_bytes, request.image_media_type) if image_bytes is not None and selected_candidate else ""
+    visual_hint = describe_image_for_search(selected_candidate, message, image_bytes, request.image_media_type) if image_bytes is not None and selected_candidate and not image_query_used else ""
     search_message_with_image = clean_text(". ".join(part for part in (
         catalog_query,
         f"Visual reference: {visual_hint}" if visual_hint else "",
@@ -3792,6 +4867,8 @@ def chat(request: ChatRequest) -> dict[str, Any]:
         lexical_query = _discovery_candidate_query(
             catalog_query, route.get("search_query"), selected_facets, search_filters,
         )
+        if image_query_used:
+            lexical_query = " ".join(image_query_skus)
         lexical_query = _strip_shape_exclusion_words(
             lexical_query,
             shape_exclusions if isinstance(shape_exclusions, list) else [],
@@ -3805,13 +4882,371 @@ def chat(request: ChatRequest) -> dict[str, Any]:
             f"Selected shopping preferences: {selected_preferences}" if selected_preferences else "",
             f"Visual reference: {visual_hint}" if visual_hint else "",
         ) if part), 900)
-        live_result = call_live_tool(
-            tenant_id, live_source, route["tool"], search_message, lang,
-            search_filters, legacy_search_message,
-        ) if live_source and route.get("tool") else {
-            "success": False, "text": "", "products": [], "products_valid": False,
-            "supported_filter_fields": [], "applied_filters": {}, "unmatched_filters": [],
-        }
+        is_sales_report = route.get("tool") == "get_sales_report"
+        report_types = route.get("report_types")
+        is_sales_report_overview = (
+            is_sales_report and isinstance(report_types, list)
+            and all(report_type in REPORT_TYPES for report_type in report_types)
+            and bool(report_types)
+        )
+        report_type = (
+            route.get("report_type") if route.get("report_type") in REPORT_TYPES
+            else requested_sales_page_type or detect_sales_report_type(message)
+        )
+        report_arguments = (
+            sales_report_arguments(
+                sales_report_prompt, report_type,
+                page=requested_sales_page if requested_sales_page_type == report_type else 1,
+                limit=10,
+            )
+            if is_sales_report and not is_sales_report_overview and report_type else None
+        )
+        if is_sales_report and not is_sales_report_overview and report_arguments is None:
+            return {"answer": {
+                        "th": "ระบุรายงานที่ต้องการ เช่น ยอดขายตาม SKU หรือยอดขายตามโลหะ",
+                        "fr": "Précisez le rapport souhaité, par exemple les ventes par SKU ou par métal.",
+                        "en": "Name the report you want, such as Sales by SKU or Sales by Metal.",
+                    }[lang], "products": [], "sales_report": None,
+                    "search": None, "intent": "live",
+                    "sources": [], "suggestions": [], "ai": False,
+                    "decision_used": bool(route.get("decision_used")), "learning_candidate_recorded": False}
+        image_text_search_dispatched = False
+        image_text_candidates: list[dict[str, Any]] = []
+        image_text_products: list[dict[str, Any]] = []
+        direct_product_query_satisfied = False
+        if image_query_used and not image_query_skus:
+            live_result = {"success": True, "text": "", "products": [], "products_valid": True,
+                           "sales_report": None, "supported_filter_fields": [],
+                           "applied_filters": {}, "unmatched_filters": []}
+        else:
+            live_result = call_live_tool(
+                tenant_id, live_source, route["tool"], search_message, lang,
+                search_filters, legacy_search_message,
+                report_arguments if is_sales_report else route.get("tool_arguments"),
+            ) if live_source and route.get("tool") and not is_sales_report_overview else {
+                "success": False, "text": "", "products": [], "products_valid": False,
+                "sales_report": None, "supported_filter_fields": [], "applied_filters": {}, "unmatched_filters": [],
+            }
+
+            image_text_search_result: dict[str, Any] = {"candidates": [], "dispatched": False}
+            if (live_source and live_source.get("integration_key") == "gis"
+                    and route.get("tool") == "search_products" and image_bytes is None and not search_filters):
+                direct_products = live_result.get("products", []) if live_result.get("products_valid") else []
+                direct_product_query_satisfied = _has_direct_product_match(search_message, direct_products)
+                if not direct_product_query_satisfied:
+                    # Direct GIS matches handle ordinary exact product searches.
+                    # Only an empty/weak lexical result reaches multimodal Qdrant.
+                    try:
+                        image_text_search_result = _search_indexed_products_by_text(
+                            tenant_id, search_message, request.image_text_search_credit_reserved,
+                        )
+                    except Exception as error:
+                        logger.warning(json.dumps({"event": "product_image_text_search_failed", "tenant_id": tenant_id,
+                                                   "error_type": type(error).__name__}))
+                        image_text_search_result["dispatched"] = False
+            image_text_search_dispatched = bool(image_text_search_result.get("dispatched"))
+            image_text_candidates = image_text_search_result.get("candidates", [])
+            if (route.get("tool") == "search_products" and live_source
+                    and live_source.get("integration_key") == "gis" and image_text_candidates):
+                current_products = live_result.get("products", []) if live_result.get("products_valid") else []
+                try:
+                    image_text_products = _hydrate_indexed_product_candidates(
+                        tenant_id, live_source, image_text_candidates, lang, search_filters,
+                        current_products if isinstance(current_products, list) else [],
+                    )
+                except Exception as error:
+                    logger.warning(json.dumps({"event": "product_image_text_candidate_hydration_failed",
+                                               "tenant_id": tenant_id, "error_type": type(error).__name__}))
+            if route.get("tool") == "search_products" and image_text_products:
+                if live_result.get("products_valid"):
+                    merged_products = list(live_result.get("products", []))
+                    seen_product_ids = {str(item.get("id") or "") for item in merged_products if isinstance(item, dict)}
+                    for item in image_text_products:
+                        product_id = str(item.get("id") or "")
+                        if product_id and product_id not in seen_product_ids:
+                            merged_products.append(item)
+                            seen_product_ids.add(product_id)
+                    live_result["products"] = merged_products[:10]
+                else:
+                    # The normal text query may miss semantic image matches. These
+                    # records have nevertheless been retrieved and ID-verified by GIS.
+                    live_result.update({
+                        "success": True, "products_valid": True,
+                        "products": image_text_products[:10], "text": "",
+                        "supported_filter_fields": [], "applied_filters": {}, "unmatched_filters": [],
+                    })
+        if route.get("tool") == "search_exchange_transactions":
+            exchange = live_result.get("exchange_transactions") if live_result.get("success") else None
+            if not isinstance(exchange, dict):
+                answer = {
+                    "th": "GIS ยังดึงรายการ Exchange ไม่สำเร็จ กรุณาตรวจ Exchange View permission และการอนุมัติเครื่องมือ MCP แล้วลองอีกครั้งค่ะ",
+                    "en": "FaroAI could not retrieve GIS Exchange transactions. Check the user's Exchange View permission and MCP tool approval, then try again.",
+                    "fr": "GIS n’a pas pu récupérer les échanges. Vérifiez le droit Exchange View de l’utilisateur et l’approbation MCP, puis réessayez.",
+                }[lang]
+                return {"answer": answer, "products": [], "exchange_transactions": None,
+                        "search": None, "intent": "live", "sources": [], "suggestions": [],
+                        "prompt_suggestions": [], "ai": False, "decision_used": False,
+                        "learning_candidate_recorded": False}
+            rows = exchange.get("transactions")
+            pagination = exchange.get("pagination")
+            if not isinstance(rows, list) or not isinstance(pagination, dict):
+                answer = {
+                    "th": "GIS ส่งผล Exchange ที่ไม่สมบูรณ์ จึงยังยืนยันรายการไม่ได้ กรุณาลองอีกครั้งค่ะ",
+                    "en": "GIS returned an incomplete Exchange result, so FaroAI cannot confirm the records. Please try again.",
+                    "fr": "GIS a renvoyé un résultat Exchange incomplet. Réessayez pour confirmer les données.",
+                }[lang]
+                return {"answer": answer, "products": [], "exchange_transactions": None,
+                        "search": None, "intent": "live", "sources": [], "suggestions": [],
+                        "prompt_suggestions": [], "ai": False, "decision_used": False,
+                        "learning_candidate_recorded": False}
+            total = pagination.get("total_transactions")
+            if not isinstance(total, int) or isinstance(total, bool) or total < 0:
+                answer = {
+                    "th": "GIS ส่งจำนวนรายการ Exchange ที่ไม่ถูกต้อง จึงยังยืนยันผลไม่ได้ กรุณาลองอีกครั้งค่ะ",
+                    "en": "GIS returned an invalid Exchange transaction count, so FaroAI cannot confirm the result. Please try again.",
+                    "fr": "GIS a renvoyé un nombre d’échanges invalide. Réessayez pour confirmer le résultat.",
+                }[lang]
+                return {"answer": answer, "products": [], "exchange_transactions": None,
+                        "search": None, "intent": "live", "sources": [], "suggestions": [],
+                        "prompt_suggestions": [], "ai": False, "decision_used": False,
+                        "learning_candidate_recorded": False}
+            if route.get("exchange_kind") == "count":
+                answer = (f"Found {total} Exchange transaction(s) for the requested period." if lang == "en"
+                          else f"พบรายการ Exchange {total} รายการในช่วงเวลาที่ระบุค่ะ" if lang == "th"
+                          else f"{total} transaction(s) Exchange trouvées pour la période demandée.")
+                return {"answer": answer, "products": [], "exchange_transactions": None,
+                        "search": {"resultCount": total, "filters": exchange.get("filters")},
+                        "intent": "live", "sources": ([{"label": clean_text(str(live_source.get("name", "GIS")), 120), "kind": "mcp"}] if live_source else []),
+                        "suggestions": [], "prompt_suggestions": [], "ai": False,
+                        "decision_used": False, "learning_candidate_recorded": False}
+            page_lines = pagination.get("page_lines")
+            answer = (
+                f"Found {total} Exchange transaction(s); showing {len(rows)} line item(s)"
+                + (f" on page {pagination['page']} of {pagination['total_pages']}." if isinstance(pagination.get("page"), int) and isinstance(pagination.get("total_pages"), int) else ".")
+                if rows else "No Exchange transactions were found for the requested period."
+            ) if lang == "en" else (
+                f"พบรายการ Exchange {total} รายการ แสดง {len(rows)} บรรทัด"
+                + (f" หน้า {pagination['page']} จาก {pagination['total_pages']}" if isinstance(pagination.get("page"), int) and isinstance(pagination.get("total_pages"), int) else "")
+                + " ค่ะ" if rows else "ไม่พบรายการ Exchange ในช่วงเวลาที่ระบุค่ะ"
+            )
+            if isinstance(page_lines, int) and page_lines != len(rows):
+                answer += (f" GIS reports {page_lines} lines for this page." if lang == "en" else f" GIS รายงาน {page_lines} บรรทัดในหน้านี้ค่ะ")
+            return {"answer": answer, "products": [], "exchange_transactions": exchange,
+                    "search": {"resultCount": total, "filters": exchange.get("filters")},
+                    "intent": "live", "sources": ([{"label": clean_text(str(live_source.get("name", "GIS")), 120), "kind": "mcp"}] if live_source else []),
+                    "suggestions": [], "prompt_suggestions": [], "ai": False,
+                    "decision_used": False, "learning_candidate_recorded": False}
+        if route.get("tool") == "search_outstanding_purchase_orders":
+            outstanding = live_result.get("outstanding_purchase_orders") if live_result.get("success") else None
+            if not isinstance(outstanding, dict):
+                answer = {
+                    "th": "GIS ยังดึงรายการ PO Outstanding ไม่สำเร็จ กรุณาตรวจสิทธิ์ Inventory View และเปิดเครื่องมือ MCP แล้วลองอีกครั้งค่ะ",
+                    "en": "FaroAI could not retrieve GIS PO Outstanding results. Check Inventory View permission and the MCP tool approval, then try again.",
+                    "fr": "Impossible de récupérer les commandes restantes dans GIS. Vérifiez le droit Inventory View et l’approbation de l’outil MCP, puis réessayez.",
+                }[lang]
+                return {"answer": answer, "products": [], "search": None,
+                        "intent": "live", "sources": [], "suggestions": [], "ai": False,
+                        "decision_used": False, "learning_candidate_recorded": False}
+
+            rows = outstanding.get("purchase_orders")
+            reported_total = outstanding.get("total")
+            if (not isinstance(rows, list)
+                    or any(not isinstance(row, dict) for row in rows)
+                    or (isinstance(reported_total, int) and reported_total < len(rows))
+                    or (isinstance(reported_total, int) and reported_total > 0 and not rows)):
+                answer = {
+                    "th": "GIS ส่งผล PO Outstanding ที่ไม่สมบูรณ์ จึงยังยืนยันจำนวนรายการไม่ได้ กรุณาลองอีกครั้งค่ะ",
+                    "en": "GIS returned an incomplete or inconsistent PO Outstanding result, so FaroAI cannot confirm the record count. Please try again.",
+                    "fr": "GIS a renvoyé un résultat de commandes incomplètement renseigné ou incohérent. Réessayez pour confirmer le nombre de résultats.",
+                }[lang]
+                return {"answer": answer, "products": [], "outstanding_purchase_orders": None,
+                        "search": None, "intent": "live",
+                        "sources": ([{"label": clean_text(str(live_source.get("name", "GIS")), 120), "kind": "mcp"}]
+                                    if live_source else []),
+                        "suggestions": [], "prompt_suggestions": [], "ai": False,
+                        "decision_used": False, "learning_candidate_recorded": False}
+            table_rows = []
+            supplier_resolution = outstanding.get("supplier_resolution")
+            prompt_choices: list[str] = []
+            if isinstance(supplier_resolution, dict) and supplier_resolution.get("status") in {"not_found", "ambiguous"}:
+                if supplier_resolution["status"] == "ambiguous":
+                    choices = supplier_resolution.get("matches") if isinstance(supplier_resolution.get("matches"), list) else []
+                    names = [str(item.get("name") or item.get("code") or "") for item in choices[:2] if isinstance(item, dict)]
+                    answer = ("GIS found more than one matching supplier: " + ", ".join(names) + ". Please use the exact supplier name or code."
+                              if lang == "en" else "GIS พบชื่อ Supplier มากกว่าหนึ่งรายการ: " + ", ".join(names) + " กรุณาระบุชื่อหรือรหัสให้ชัดเจนค่ะ")
+                else:
+                    answer = ("No matching supplier was found in this GIS organization."
+                              if lang == "en" else "ไม่พบ Supplier ที่ตรงกันใน GIS organization นี้ค่ะ")
+            elif not rows:
+                answer = ("No outstanding purchase orders were found."
+                          if lang == "en" else "ไม่พบ PO ที่อนุมัติแล้วและยังมียอดค้างรับค่ะ")
+            else:
+                prompt_choices = []
+            has_supplier_resolution_issue = (
+                isinstance(supplier_resolution, dict)
+                and supplier_resolution.get("status") in {"not_found", "ambiguous"}
+            )
+            if not rows and not has_supplier_resolution_issue:
+                prompt_choices = []
+            elif rows:
+                count = reported_total if isinstance(reported_total, int) else len(rows)
+                entries = []
+                for row in rows[:20]:
+                    if not isinstance(row, dict):
+                        continue
+                    po_number = str(row.get("po_no") or "PO number unavailable")[:80]
+                    supplier = str(row.get("supplier_name") or "Supplier unavailable")[:120]
+                    location = str(row.get("location_name") or "Location unavailable")[:120]
+                    quantity = row.get("outstanding_quantity")
+                    amount = row.get("outstanding_amount")
+                    date = str(row.get("transaction_date") or "")[:40]
+                    delivery = str(row.get("delivery_date") or "")[:40]
+                    table_rows.append({
+                        "po_no": po_number,
+                        "supplier_name": supplier,
+                        "location_name": location,
+                        "transaction_date": date,
+                        "delivery_date": delivery,
+                        "outstanding_quantity": quantity,
+                        "outstanding_amount": amount,
+                        "line_count": row.get("line_count") if isinstance(row.get("line_count"), int) else 0,
+                        "status": "approved_outstanding",
+                    })
+                    detail = f"{po_number} — {supplier} — {location}"
+                    if date:
+                        detail += f" — {date}"
+                    if delivery:
+                        detail += f" — delivery {delivery}"
+                    if quantity is not None:
+                        detail += f" — remaining qty {quantity}"
+                    if amount is not None:
+                        detail += f" — remaining amount {amount}"
+                    entries.append(detail)
+                heading = (f"Found {count} approved PO(s) with quantity remaining to receive. "
+                           if lang == "en" else f"พบ PO ที่อนุมัติแล้วและยังมียอดค้างรับ {count} ใบ ")
+                answer = heading + " | ".join(entries)
+            return {"answer": answer, "products": [],
+                    "outstanding_purchase_orders": {
+                        "total": outstanding.get("total") if isinstance(outstanding.get("total"), int) else len(rows),
+                        "rows": table_rows,
+                    },
+                    "search": {"resultCount": len(rows), "filters": request.state},
+                    "intent": "live",
+                    "sources": ([{"label": clean_text(str(live_source.get("name", "GIS")), 120), "kind": "mcp"}]
+                                if live_source else []),
+                    "suggestions": [], "prompt_suggestions": prompt_choices, "ai": False, "decision_used": False,
+                    "learning_candidate_recorded": False}
+        if route.get("tool") == "search_purchase_orders":
+            purchase_orders = live_result.get("purchase_orders") if live_result.get("success") else None
+            if not isinstance(purchase_orders, dict):
+                answer = {
+                    "th": "GIS ยังดึงรายการ PO ไม่สำเร็จ กรุณาตรวจสิทธิ์ Inventory View และการอนุมัติเครื่องมือ MCP แล้วลองอีกครั้งค่ะ",
+                    "en": "FaroAI could not retrieve GIS purchase orders. Check Inventory View permission and MCP tool approval, then try again.",
+                    "fr": "Impossible de récupérer les commandes GIS. Vérifiez le droit Inventory View et l’approbation de l’outil MCP, puis réessayez.",
+                }[lang]
+                return {"answer": answer, "products": [], "purchase_orders": None,
+                        "search": None, "intent": "live",
+                        "sources": [], "suggestions": [], "ai": False,
+                        "decision_used": False, "learning_candidate_recorded": False}
+            rows = purchase_orders.get("rows", [])
+            total = purchase_orders.get("total") if isinstance(purchase_orders.get("total"), int) else len(rows)
+            if total < len(rows) or (not rows and total > 0):
+                answer = {
+                    "th": "GIS ตอบจำนวน PO ไม่ตรงกับรายการที่ส่งมา จึงยังยืนยันได้ไม่ปลอดภัย กรุณาลองอีกครั้งค่ะ",
+                    "en": "GIS returned an inconsistent PO count and result list, so FaroAI cannot confirm whether matching records exist. Please try again.",
+                    "fr": "GIS a renvoyé un nombre de commandes incohérent avec la liste. Réessayez pour confirmer les données.",
+                }[lang]
+                return {"answer": answer, "products": [], "purchase_orders": None,
+                        "search": None, "intent": "live",
+                        "sources": ([{"label": clean_text(str(live_source.get("name", "GIS")), 120), "kind": "mcp"}]
+                                    if live_source else []),
+                        "suggestions": [], "prompt_suggestions": [], "ai": False,
+                        "decision_used": False, "learning_candidate_recorded": False}
+            approved_only = (route.get("tool_arguments", {}).get("status") == 3
+                             if isinstance(route.get("tool_arguments"), dict) else False)
+            answer = (
+                (f"Found {total} approved purchase order(s); showing {len(rows)}."
+                 if approved_only else f"Found {total} purchase order(s); showing {len(rows)}.")
+                if lang == "en" else
+                (f"พบ PO ที่อนุมัติแล้ว {total} รายการ แสดง {len(rows)} รายการค่ะ"
+                 if approved_only else f"พบใบสั่งซื้อ {total} รายการ แสดง {len(rows)} รายการค่ะ")
+            ) if rows else (
+                ("No approved purchase orders were found." if approved_only else "No purchase orders were found.")
+                if lang == "en" else
+                ("ไม่พบ PO ที่อนุมัติแล้วค่ะ" if approved_only else "ไม่พบใบสั่งซื้อค่ะ")
+            )
+            purchase_orders_result = dict(purchase_orders)
+            route_arguments = route.get("tool_arguments")
+            if isinstance(route_arguments, dict) and isinstance(route_arguments.get("status"), int):
+                purchase_orders_result["status_filter"] = route_arguments["status"]
+            return {"answer": answer, "products": [], "purchase_orders": purchase_orders_result,
+                    "search": {"resultCount": len(rows), "filters": request.state}, "intent": "live",
+                    "sources": ([{"label": clean_text(str(live_source.get("name", "GIS")), 120), "kind": "mcp"}]
+                                if live_source else []),
+                    "suggestions": [], "prompt_suggestions": [], "ai": False, "decision_used": False,
+                    "learning_candidate_recorded": False}
+        if is_sales_report:
+            if is_sales_report_overview:
+                sales_reports = _fetch_sales_report_overview(
+                    tenant_id, live_source, sales_report_prompt, lang,
+                ) if live_source else [
+                    {"report_type": report_type, "status": "unavailable", "data": None,
+                     "error_code": "sales_report_unavailable"}
+                    for report_type in report_types
+                ]
+                return {
+                    "answer": {"th": "รายงานยอดขาย", "en": "Sales overview", "fr": "Aperçu des ventes"}[lang],
+                    "products": [], "sales_report": None, "sales_reports": sales_reports,
+                    "sales_report_prompt": sales_report_prompt,
+                    "search": {"filters": request.state},
+                    "intent": "live", "sources": ([{"label": clean_text(str(live_source.get("name", "GIS")), 120), "kind": "mcp"}]
+                                                        if live_source else []),
+                    "suggestions": [], "prompt_suggestions": [], "ai": False,
+                    "decision_used": bool(route.get("decision_used")),
+                    "learning_candidate_recorded": False,
+                }
+            sales_report = live_result.get("sales_report") if live_result.get("success") else None
+            if not report_arguments or not isinstance(sales_report, dict):
+                answer = {
+                    "th": "ดึงรายงานยอดขายจาก GIS ไม่สำเร็จ กรุณาตรวจสิทธิ์รายงานและการเชื่อมต่อ MCP แล้วลองอีกครั้ง",
+                    "fr": "Impossible de récupérer le rapport de ventes GIS. Vérifiez les autorisations et la connexion MCP, puis réessayez.",
+                    "en": "FaroAI could not retrieve this GIS sales report. Check the report permission and MCP connection, then try again.",
+                }[lang]
+                unavailable_reports = ([{"report_type": report_type, "status": "unavailable", "data": None,
+                                         "error_code": _sales_report_error_code(live_result.get("error"))}]
+                                       if requested_sales_page_type and report_type else None)
+                return {"answer": answer, "products": [], "sales_report": None,
+                        **({"sales_reports": unavailable_reports,
+                            "sales_report_prompt": sales_report_prompt} if unavailable_reports else {}),
+                        "search": None, "intent": "live",
+                        "sources": [], "suggestions": [], "ai": False,
+                        "decision_used": bool(route.get("decision_used")), "learning_candidate_recorded": False}
+            report_titles = {
+                "sales_by_location": {"th": "ยอดขายตามสาขา", "en": "Sales by Location", "fr": "Ventes par lieu"},
+                "sales_by_sku": {"th": "ยอดขายตาม SKU", "en": "Sales by SKU", "fr": "Ventes par SKU"},
+                "sales_by_metal": {"th": "ยอดขายตามโลหะ", "en": "Sales by Metal", "fr": "Ventes par métal"},
+                "sales_by_metal_and_stone": {"th": "ยอดขายตามโลหะและอัญมณี", "en": "Sales by Metal & Stone", "fr": "Ventes par métal et pierre"},
+                "sales_by_stone": {"th": "ยอดขายตามอัญมณี", "en": "Sales by Stone", "fr": "Ventes par pierre"},
+                "sales_by_size": {"th": "ยอดขายตามขนาด", "en": "Sales by Size", "fr": "Ventes par taille"},
+                "sales_by_collection": {"th": "ยอดขายตามคอลเลกชัน", "en": "Sales by Collection", "fr": "Ventes par collection"},
+                "sales_by_style": {"th": "ยอดขายตามสไตล์", "en": "Sales by Style", "fr": "Ventes par style"},
+                "sales_by_salesperson": {"th": "ยอดขายตามพนักงานขาย", "en": "Sales by Salesperson", "fr": "Ventes par vendeur"},
+                "sales_by_item": {"th": "ยอดขายตามสินค้า", "en": "Sales by Item", "fr": "Ventes par article"},
+                "sales_by_stock_aging": {"th": "รายงานอายุสต็อก", "en": "Sales by Stock Aging", "fr": "Ancienneté du stock"},
+            }
+            report_title = report_titles[sales_report["report_type"]][lang]
+            prompt_choices = [] if sales_report.get("data") else suggest_prompts(message, sources, request.scopes, empty_module="sales")
+            if prompt_choices:
+                report_title = "No rows were returned for this report. Did you mean one of these?"
+            page_report_payload = {**sales_report, "status": "success"}
+            return {"answer": report_title, "products": [], "sales_report": sales_report,
+                    **({"sales_reports": [page_report_payload],
+                        "sales_report_prompt": sales_report_prompt} if requested_sales_page_type else {}),
+                    "search": {"resultCount": len(sales_report.get("data", [])), "filters": request.state},
+                    "intent": "live", "sources": ([{"label": clean_text(str(live_source.get("name", "GIS")), 120), "kind": "mcp"}]
+                                                       if live_source else []),
+                    "suggestions": [], "prompt_suggestions": prompt_choices, "ai": False, "decision_used": bool(route.get("decision_used")),
+                    "learning_candidate_recorded": False}
         is_product_search = route.get("tool") == "search_products"
         if is_product_search:
             skill_info, skill_instructions = activate("base.jewelry-search", "discovery.product")
@@ -3840,26 +5275,41 @@ def chat(request: ChatRequest) -> dict[str, Any]:
                 products = remove_excluded_stone_shapes(
                     products, excluded_shapes if isinstance(excluded_shapes, list) else [],
                 )
-                products = rerank_live_products_with_vectors(tenant_id, search_message, products)
+                if image_query_used:
+                    image_ranks = {item["product_id"]: index for index, item in enumerate(image_query_candidates)}
+                    sku_ranks = {item["sku"].casefold(): index for index, item in enumerate(image_query_candidates)}
+                    original_order = {str(item.get("id")): index for index, item in enumerate(products)}
+                    products.sort(key=lambda item: (
+                        image_ranks.get(str(item.get("id")), sku_ranks.get(str(item.get("sku", "")).casefold(), len(image_ranks) + original_order[str(item.get("id"))])),
+                        original_order[str(item.get("id"))],
+                    ))
+                else:
+                    if not direct_product_query_satisfied and not search_filters and not image_text_candidates:
+                        products = rerank_live_products_with_vectors(tenant_id, search_message, products)
+                    if image_text_candidates:
+                        image_ranks = {item["product_id"]: index for index, item in enumerate(image_text_candidates)}
+                        sku_ranks = {item["sku"].casefold(): index for index, item in enumerate(image_text_candidates)}
+                        original_order = {str(item.get("id")): index for index, item in enumerate(products)}
+                        products.sort(key=lambda item: (
+                            image_ranks.get(str(item.get("id")),
+                                            sku_ranks.get(str(item.get("sku", "")).casefold(),
+                                                          len(image_ranks) + original_order[str(item.get("id"))])),
+                            original_order[str(item.get("id"))],
+                        ))
                 soft_facets = {
                     facet: value for facet, value in selected_facets.items()
                     if facet in {"Who is it for?", "Occasion", "Theme", "Size", "Wear/Lifestyle"}
                 }
-                products, model_ranked = _rank_live_candidates_with_model(
-                    tenant_id, message, soft_facets, products, lang, selected_candidate, skill_instructions,
-                )
+                if image_query_used or image_text_candidates:
+                    model_ranked = False
+                else:
+                    products, model_ranked = _rank_live_candidates_with_model(
+                        tenant_id, message, soft_facets, products, lang, selected_candidate, skill_instructions,
+                    )
             else:
                 model_ranked = False
             excluded_shapes = search_filters.get("stone_shape_exclude", [])
             if live_result["products_valid"] and products:
-                product_context = "\n".join(
-                    "Product: " + " | ".join(str(value) for value in (
-                        item.get("sku") or item["id"], item["name"], item.get("productType") or "",
-                        f'{item["currency"]} {item["price"]}' if item.get("price") is not None else "",
-                        item.get("availability") or "", item.get("summary") or "",
-                    ) if value)
-                    for item in products
-                )
                 fallback = deterministic_answer(products, [], lang)
                 has_unverified_excluded_shape = (
                     bool(excluded_shapes)
@@ -3876,12 +5326,14 @@ def chat(request: ChatRequest) -> dict[str, Any]:
                     }[lang]
                     used_model = False
                 elif model_ranked:
-                    answer = deterministic_answer(products, [], lang)
+                    answer = fallback
                     used_model = True
                 else:
-                    answer, used_model = build_answer(
-                        tenant_id, message, request.history, product_context, lang, fallback, selected_candidate, skill_instructions,
-                    )
+                    # Product cards already contain the verified result. A second
+                    # model call only to write an introduction is redundant and
+                    # adds latency to every successful catalog search.
+                    answer = fallback
+                    used_model = False
             elif live_result["products_valid"] and not answer:
                 products = []
                 answer = deterministic_answer([], [], lang)
@@ -3894,6 +5346,23 @@ def chat(request: ChatRequest) -> dict[str, Any]:
                     "en": "I could not verify product details right now. Please try again or contact our team.",
                 }[lang]
                 used_model = False
+            prompt_choices = []
+            if live_result["products_valid"] and not products:
+                # A bare name such as "Ruby" is searched in the catalog first.
+                # Only after GIS confirms zero product matches do we offer
+                # other explicit roles; never probe Customer or PO data here.
+                prompt_choices = suggest_product_empty_result_prompts(
+                    original_message, mcp_sources, request.scopes,
+                )
+                if not prompt_choices and not is_product_discovery_query(message):
+                    prompt_choices = suggest_prompts(message, sources, request.scopes, empty_module="products")
+            if prompt_choices:
+                label = clean_text(message.strip().strip(" .?!"), 80)
+                answer = {
+                    "th": f"ไม่พบสินค้าที่ตรงกับ “{label}” ต้องการค้นในส่วนอื่นหรือไม่?",
+                    "fr": f"Aucun produit vérifié ne correspond à « {label} ». Souhaitez-vous chercher dans un autre module ?",
+                    "en": f"No verified product match was found for “{label}”. Did you mean to search another area?",
+                }[lang]
             return {
                 "answer": answer,
                 "products": products,
@@ -3902,7 +5371,8 @@ def chat(request: ChatRequest) -> dict[str, Any]:
                 "sources": ([{"label": clean_text(str(live_source.get("name", "MCP source")), 120), "kind": "mcp"}]
                             if products and live_source else []),
                 "suggestions": [],
-                "ai": used_model,
+                "prompt_suggestions": prompt_choices,
+                "ai": used_model or image_query_used or image_text_search_dispatched or bool(visual_hint),
                 "decision_used": bool(route.get("decision_used")),
                 "learning_candidate_recorded": False,
                 "base_skill": skill_info,
@@ -3917,7 +5387,7 @@ def chat(request: ChatRequest) -> dict[str, Any]:
         answer, used_model = build_answer(tenant_id, message, request.history, live_context or "LIVE_DATA_UNAVAILABLE", lang, fallback, selected_candidate)
         # Dynamic MCP results are used for this response only and never written into vector or answer caches.
         return {
-            "answer": answer, "products": [], "search": {"resultCount": 0, "filters": request.state},
+            "answer": answer, "products": [], "search": None,
             "intent": "live", "sources": [], "suggestions": [], "ai": used_model,
             "decision_used": bool(route.get("decision_used")),
             "learning_candidate_recorded": False,
@@ -3960,8 +5430,11 @@ def chat(request: ChatRequest) -> dict[str, Any]:
         skill_info, skill_instructions = None, ""
     if unsupported_local_filters:
         used_model = False
-    elif products and model_ranked:
-        answer, used_model = fallback, True
+    elif products:
+        # The UI presents these verified records as product cards; generating a
+        # prose summary for the same records adds a provider round trip without
+        # adding information. Keep the deterministic response for API clients.
+        answer, used_model = fallback, model_ranked
     else:
         answer, used_model = build_answer(tenant_id, message, request.history, context or "NO_VERIFIED_CONTEXT", lang, fallback, selected_candidate, skill_instructions)
     add_product_urls(products)
@@ -3979,6 +5452,20 @@ def chat(request: ChatRequest) -> dict[str, Any]:
             lang, [{**source, "source_id": knowledge[index].get("source_id", "")}
                    for index, source in enumerate(sources)],
         )
+    prompt_choices = []
+    if not products and not knowledge:
+        prompt_choices = suggest_product_empty_result_prompts(
+            original_message, mcp_sources, request.scopes,
+        )
+        if not prompt_choices and not is_product_discovery_query(message):
+            prompt_choices = suggest_prompts(message, sources, request.scopes, empty_module="products")
+    if prompt_choices:
+        label = clean_text(message.strip().strip(" .?!"), 80)
+        answer = {
+            "th": f"ไม่พบสินค้าที่ตรงกับ “{label}” ต้องการค้นในส่วนอื่นหรือไม่?",
+            "fr": f"Aucun produit vérifié ne correspond à « {label} ». Souhaitez-vous chercher dans un autre module ?",
+            "en": f"No verified product match was found for “{label}”. Did you mean to search another area?",
+        }[lang]
     return {
         "answer": answer,
         "products": products,
@@ -3990,6 +5477,7 @@ def chat(request: ChatRequest) -> dict[str, Any]:
             "fr": ["Bague en diamant", "Un bijou pour tous les jours", "Comment livrez-vous ?"],
             "en": ["Diamond ring around 1 carat", "Something for everyday wear", "How do you ship?"],
         }[lang],
+        "prompt_suggestions": prompt_choices,
         "ai": used_model,
         "decision_used": bool(route.get("decision_used")),
         "learning_candidate_recorded": learning_candidate_recorded,

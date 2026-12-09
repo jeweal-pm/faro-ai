@@ -17,7 +17,7 @@ Provide (1) an AI discovery experience matching the user's visual reference and 
 - `ai-service/` owns model calls, MCP calls, embedding, retrieval and worker jobs.
 - PostgreSQL is the source of truth; Redis is coordination; Qdrant is the vector index.
 - `backoffice/` is a new Next.js App Router application. The browser must not call gateway admin endpoints directly with credentials, AI providers, Qdrant, Redis, PostgreSQL, or Python. Server components/actions call Hono through a private service URL.
-- The public discovery page is tenant-bound by deployment configuration and calls Hono from a Next.js server action. It is disabled by default in multi-tenant deployments unless a specific demo tenant/API credential is configured. The browser never supplies the trusted tenant ID or FaroAI API key.
+- The customer-facing discovery page requires authentication. Backoffice derives the tenant from its server-side session and forwards session-authorized requests; the browser never supplies the tenant ID or a FaroAI API key.
 - All mutations require an authenticated platform administrator and create an audit record.
 
 ## 3. Deploy-time configuration
@@ -43,9 +43,6 @@ BACKOFFICE_LOCAL_ADMIN_PASSWORD_HASH_B64=   # base64-encoded Argon2id hash for C
 FAROAI_CONFIG_ENCRYPTION_KEY=
 BACKOFFICE_URL=http://127.0.0.1:3001
 FAROAI_API_INTERNAL_URL=http://api:3000
-FAROAI_DEMO_ENABLED=false
-FAROAI_DEMO_TENANT_ID=
-FAROAI_DEMO_API_KEY=
 ```
 
 Rules:
@@ -58,7 +55,7 @@ Rules:
 - Disabling both local auth and OIDC while Backoffice is enabled is a startup error.
 - Disabling `BACKOFFICE_ENABLED` disables all UI and admin API routes.
 - `FAROAI_CONFIG_ENCRYPTION_KEY` is a 32-byte key supplied in base64; do not generate a fallback in application code.
-- The public discovery page requires `FAROAI_DEMO_ENABLED=true`, a configured tenant UUID, and a server-only tenant API key. In `single` mode its tenant ID must equal `FAROAI_SINGLE_TENANT_ID`. Missing/invalid values disable chat and show a safe setup state.
+- Customer discovery requests use the authenticated tenant session; do not configure a deployment-wide demo tenant or API-key fallback.
 - Use HTTPS in hosted deployments. HTTP cookies are permitted only for loopback local development.
 - A loopback MCP address refers to the AI service container itself when FaroAI runs in Docker.
 - MCP connection tests use the installed Streamable HTTP SDK API and return safe, actionable failure categories for an unapproved hostname, TLS policy, timeout, unreachable endpoint, rejected credentials, or protocol mismatch. Do not return URLs, response bodies, headers, or credentials in errors.
@@ -106,14 +103,14 @@ Rules:
 
 1. **Overview:** tenant count/status, assigned/used/available request credits, provider readiness, active MCP sources, pending/failed embedding jobs, and recent admin audit events.
 2. **Tenants:** paginated list, create, rename, activate/suspend, and inspect tenant policy. In `single` mode, show only configured tenant and disable cross-tenant create/select.
-3. **Credits:** show available/assigned/used request units; append-only grant or adjustment with required reason; show ledger history. Disallow adjustments that would make a tenant balance negative.
-4. **Providers:** create/update/delete global provider connections for OpenRouter, Ollama and LM Studio; set/rotate credentials; set each connection's maximum input and output rate; automatically sync its model catalog and reported prices; show discovered/eligible counts and last sync. Do not expose model checkboxes or manual per-model price entry. Hide or disable external providers when deployment policy forbids them. AWS Bedrock remains unsupported until its adapter exists.
+3. **Credits:** show available/assigned/used request units; append-only grant or adjustment with required reason; show ledger history. Disallow adjustments that would make a tenant balance negative. Show a separate product-image reindex balance (available/reserved/consumed) and allow platform admins to grant/correct it with a required reason and idempotency key. Reindex units are not model-request credits or USD.
+4. **Providers:** create/update/delete global provider connections for OpenRouter, Ollama and LM Studio; set/rotate credentials; configure separate chat input/output, product-embedding text input, and image-per-image price caps; automatically sync model catalogs and reported prices; show discovered/eligible counts and last sync. The embedding cap does not change Jev/chat model eligibility. Do not expose model checkboxes or manual per-model price entry. Hide or disable external providers when deployment policy forbids them. AWS Bedrock remains unsupported until its adapter exists.
 5. **Jev model routing:** select a tenant and configure only its additional request-cost ceiling and token/image budgets. Show the count of models that pass their provider connection limits. The gateway filters models before Jev; Jev chooses a candidate per request. Do not expose or let the browser submit provider credentials or arbitrary model IDs.
 6. **MCP connections:** tenant-scoped GIS, GMS, ERP and generic MCP connection cards. Configure the Streamable HTTP endpoint URL and Bearer API key; save secrets encrypted and show only a masked hint afterwards. Provide a connection test that performs `initialize` and `tools/list`. Show discovered tool names separately from the explicit allowed-tool selection. A connection cannot be used by Jev until the test succeeds and at least one tool is approved. Enforce the deployment hostname allow-list and do not expose secrets or endpoint URLs to Jev. Existing indexed knowledge sources and embedding jobs remain separate from live MCP connections.
 7. **Knowledge and embedding jobs:** list approved sources, documents, jobs and status; submit approved documents; retry failed jobs; cancel pending/queued jobs; inspect model/collection metadata. Destructive removal requires confirmation and creates an audit event. Do not expose raw Qdrant admin credentials.
 8. **Retrieval playground:** select tenant only in multi mode; submit a query through an admin-only Hono endpoint; display filtered retrieval results and model/collection metadata without exposing Qdrant to the browser.
 9. **Audit:** paginated immutable event list with actor, action, resource, tenant, timestamp, correlation ID, and safe metadata. Never include secrets, raw prompts, or provider tokens.
-10. **Settings:** show effective deployment/auth/provider-mode flags read-only. Changes to deployment-wide env flags require redeploy and cannot be edited in the browser.
+10. **Settings:** show effective deployment/auth/provider-mode flags read-only. Changes to deployment-wide env flags require redeploy and cannot be edited in the browser. Platform admins can save one allowlisted, global product-image embedding-model preference (`voyageai/voyage-multimodal-3.5-20260727`, `amazon/titan-embed-image-v1`, `perplexity/pplx-embed-v2-context-0.6b`, or `google/gemini-embedding-2`). The setting is audited metadata only; it does not call a provider or enable image indexing. Jev does not select this model per request. Changing models after vectors exist requires a new versioned image collection and reindex.
 
 All screens implement loading, empty, success, validation, permission, and API failure states. Long lists are server-paginated. Forms use accessible labels, keyboard operation, and explicit confirmation for destructive actions.
 
@@ -133,8 +130,10 @@ All routes are under `/admin/v1`, separate from `/v1` tenant API keys.
 
 - `GET/POST /admin/v1/tenants`, `GET/PATCH /admin/v1/tenants/:id`
 - `GET/POST /admin/v1/tenants/:id/credits`, `GET /admin/v1/tenants/:id/credits/ledger`
+- `POST /admin/v1/tenants/:id/reindex-credits`, `GET /admin/v1/tenants/:id/reindex-credits/ledger` — platform-admin grant/correction and audit view for image reindex units.
 - `GET/POST/PATCH/DELETE /admin/v1/providers` and `POST /admin/v1/providers/:id/test`
 - `GET/PUT /admin/v1/tenants/:id/model-candidates`
+- `GET/PUT /admin/v1/system/product-image-embedding-model` — read/save the platform-wide allowlisted image-model preference; no inference is started.
 - `GET /admin/v1/tenants/:id/mcp/connections`
 - `PUT /admin/v1/tenants/:id/mcp/connections/:integration` — save endpoint, optional API-key rotation, enabled state and allowed-tool list.
 - `POST /admin/v1/tenants/:id/mcp/connections/:integration/test` — perform MCP handshake and return discovered tool names; never return the API key.
@@ -149,12 +148,14 @@ Every request/response has a stable JSON envelope with `success`, optional `data
 ## 7. Data model changes
 
 - `platform_admin_sessions`: hashed token, admin subject/email, auth method, creation/expiry/revocation, last-seen.
-- `provider_connections`: provider, endpoint, enabled flag, connection-specific maximum input/output USD per 1M tokens, internal derived eligible-model IDs, encrypted credential fields, masked hint, and timestamps.
+- `provider_connections`: provider, endpoint, enabled flag, separate maximum chat input/output and product-embedding text-input USD per 1M tokens, maximum image USD per image, internal derived chat-eligible model IDs, encrypted credential fields, masked hint, and timestamps.
 - `provider_model_catalog` and `provider_model_pricing`: synced provider models, availability, provider-reported input/output/image prices, price source, and freshness. Free, unknown, stale, unavailable, or over-cap models are excluded.
 - `tenant_model_candidates`: automatically materialized runtime candidate IDs derived from each tenant's currently eligible provider models. Jev can return only a candidate ID in the gateway's current eligible set. [ADR-0013](../adr/0013-bound-model-routing-by-price.md) adds an optional per-tenant request spend ceiling; [ADR-0014](../adr/0014-image-pricing-and-free-model-exclusion.md) covers image estimates. Free-model exclusion is mandatory under [ADR-0016](../adr/0016-provider-specific-price-caps-and-automatic-model-selection.md). Request credits remain separate.
 - `tenant_mcp_connections`: tenant, integration key (`gis`, `gms`, `erp`, or `custom`), endpoint URL, encrypted API key fields, masked hint, enabled/test status, discovered tools, approved tools, and timestamps. Unique per tenant and integration key.
 - `tenant_credit_accounts`: tenant, cached balance, updated timestamp; balance must equal sum of append-only ledger entries.
 - `tenant_credit_ledger`: tenant, signed integer request-credit units, entry kind, reason, actor, correlation ID, creation timestamp.
+- `tenant_reindex_credit_accounts`: tenant, spendable/reserved/consumed image-reindex units, updated timestamp.
+- `tenant_reindex_credit_ledger`: append-only signed deltas for spendable/reserved/consumed balances, entry kind, reason, actor, correlation ID, idempotency key and timestamp. Grants/adjustments are implemented; job reservation and inference settlement are not yet connected.
 - `audit_events`: add platform actor identity/auth method and safe metadata; retain tenant-scoped audit events and permit explicitly global platform events.
 - Migrations must be versioned and applied to existing named PostgreSQL volumes; do not rely on init SQL rerunning.
 
@@ -165,6 +166,7 @@ Every request/response has a stable JSON envelope with `success`, optional `data
 - `ai=false` deterministic responses remain available at zero credits.
 - Admin grant/adjustment is one transaction that appends ledger entry and updates the account; only platform admins may write it.
 - No token/currency conversion is implied. Dashboard labels the unit “model request credits”.
+- Product image reindex quota is a distinct unit. Reserve eligible image count atomically before starting a job; consume one unit per image when the OpenRouter multimodal embedding call is dispatched, including timeouts and invalid output; release units only for failures before inference starts. A new retry call consumes another unit. Image-query embedding is outside this quota.
 
 ## 9. Acceptance criteria
 
@@ -177,6 +179,8 @@ Every request/response has a stable JSON envelope with `success`, optional `data
 - [ ] Local login is optional, requires pre-hashed credential, has rate limiting, and cannot be enabled with an empty password hash.
 - [ ] `multi` mode permits platform admins to manage multiple tenants; `single` mode scopes every operation to the configured tenant and rejects another tenant ID.
 - [ ] Tenant lifecycle and credit grant/adjustment are auditable and tenant-scoped.
+- [ ] Platform admin can grant/correct per-tenant product-image reindex units in the separate ledger; the allocation request is idempotent and cannot create a negative available balance.
+- [ ] Image reindex cannot call an embedding model until atomic reserve/charge/release handling is connected to confirmed provider outcomes.
 - [ ] Concurrent chat requests cannot spend more model credits than available; zero-credit and deterministic fallback behavior follows section 8.
 - [ ] Provider credentials are encrypted at rest and never returned to browser/API responses; allowed models/endpoints are enforced server-side.
 - [ ] Local LLM mode is disabled by default; local endpoints work only when enabled and pass SSRF/allow-list checks.

@@ -29,7 +29,7 @@
 - Application tokens are tenant-scoped and carry only the approved scopes associated with their credential.
 - Existing `/v1/*` middleware validates both existing tenant API keys and expiring application access tokens. Expired or revoked tokens fail with 401. All operations still enforce endpoint scopes, tenant activation, consent and single-tenant deployment rules.
 - `/tenant/v1/discovery/chat` accepts only the authenticated tenant session, validates CSRF/origin, and uses session-derived tenant context. It never accepts a tenant ID from the browser.
-- Server actions forward the tenant session to session-authorized FaroAI endpoints; they must not use `FAROAI_DEMO_API_KEY` as a fallback.
+- Server actions forward the tenant session to session-authorized FaroAI endpoints; they must not fall back to a deployment-wide tenant credential.
 
 ## Audit and privacy
 
@@ -49,4 +49,4 @@
 
 ## Rollout
 
-Apply the additive PostgreSQL migration before deploying gateway code. Existing tenant administrator accounts continue to work. Existing static API keys remain valid for integrations that already use them. The homepage no longer uses the demo API key; configure an active tenant admin account to use it.
+Apply the additive PostgreSQL migration before deploying gateway code. Existing tenant administrator accounts continue to work. Existing static API keys remain valid for integrations that already use them. The homepage uses the authenticated tenant session; configure an active tenant administrator account for sign-in.
