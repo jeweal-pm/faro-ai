@@ -1,6 +1,6 @@
 # SPEC: Tenant product image indexing and visual search
 
-- **Status:** Local implementation includes generated visual tags as well as image embeddings. Migration 030 is applied locally; gateway/Backoffice builds, Python compilation and local service health checks passed. No provider inference, live relevance verification or production deployment has occurred.
+- **Status:** Local implementation includes generated visual tags, exact normalized-tag lookup, and image embeddings. Migrations 030 and 031 are applied locally; focused exact-tag tests, Python compilation, and local AI-service health passed. A local demo3 exact-tag lookup found 3 `faceted` products in about 17–22 ms at the database lookup stage. Live GIS end-to-end latency and production behavior have not been verified; the broader AI-service suite still has failing tests.
 - **Date:** 2026-12-08
 - **Decisions:** [ADR-0070](../adr/0070-product-image-reindex-credit-accounting.md), [ADR-0071](../adr/0071-cross-modal-text-search-over-product-image-vectors.md), [ADR-0072](../adr/0072-separate-product-embedding-price-caps.md), [ADR-0073](../adr/0073-product-image-visual-tags.md)
 
@@ -21,7 +21,8 @@ choose a Qdrant collection from free-form prose.
 | Request route | Search source | When it runs |
 | --- | --- | --- |
 | Product lookup | Tenant's approved GIS `search_products` tool | First, for every routed product lookup |
-| Product text/image semantics | Model-specific `faroai_product_images_v1_<model>` collection | Only when unfiltered GIS text results do not directly match requested product terms, or the user supplied a reference image |
+| Exact visual-tag match | Tenant/model-filtered normalized tag terms in PostgreSQL, then authorized GIS hydration | First for an unfiltered text product query that exactly matches a complete stored visual tag |
+| Product text/image semantics | Model-specific `faroai_product_images_v1_<model>` collection | Only when there is no exact tag match and unfiltered GIS text results do not directly match requested product terms, or the user supplied a reference image |
 | Approved knowledge question | `approved_knowledge_v1` and `base.knowledge-answer` | Only after routing to the knowledge-answer workflow |
 | Existing product text-vector reranking | Configured `faroai_products_v1` product-text collection | Only for a product request that lacks a strong direct GIS match and has no explicit filters; it is separate from both knowledge and image collections |
 | PO, inventory, customer, exchange, sales or other GIS module | Its approved GIS MCP tool | Never query product-image Qdrant for these modules |
@@ -35,13 +36,22 @@ separate skills or service paths.
 
 - Run only after FaroAI has routed the request to the tenant's approved GIS
   `search_products` tool and completed the existing Product View check. Never
-  send PO, customer, sales, knowledge or other non-product prompts to the
-  product-image embedding path.
-- Run the ordinary GIS product search first. For a request with no explicit
-  filters, if a returned GIS record contains every meaningful requested term
-  or the exact normalized query phrase, use that direct result and skip both
-  multimodal text embedding and product-vector reranking. This is the fast path
-  for simple product names, SKU, metal, stone and item lookups.
+  send PO, customer, sales, knowledge or other non-product prompts to either
+  product-image search path.
+- For an unfiltered text query, compare its entire NFKC-normalized,
+  case-insensitive phrase with active indexed visual tags before broad GIS
+  lookup. On an exact tag hit, return only those matching products; hydrate
+  each candidate through the approved GIS tool and display only exact GIS
+  product-ID matches. Do not append generic GIS or semantic-neighbor results.
+  This path does not call Jev for a compact catalog probe, OpenRouter query
+  embedding, or Qdrant. For example, `faceted` returns only the products whose
+  active stored tags contain the complete term `faceted`.
+- If there is no exact full-tag hit, run the ordinary GIS product search. For a
+  request with no explicit filters, if a returned GIS record contains every
+  meaningful requested term or the exact normalized query phrase, use that
+  direct result and skip multimodal text embedding and product-vector
+  reranking. This is the fast path for simple product names, SKUs, metals,
+  stones and item lookups.
 - Only if the direct GIS result is empty or does not match the requested terms,
   and the request has no explicit filters, may FaroAI embed the bounded query
   with the active image model and search its same 1024-dimensional multimodal
@@ -107,8 +117,11 @@ separate skills or service paths.
   job-item and index rows. Append a short, bounded rendering of those tags to
   the metadata text sent with the image to the multimodal embedding model. This
   lets typed searches use image-derived descriptors without treating them as
-  verified product facts. Qdrant stores the resulting vector and tag-model
-  version needed for retrieval/recovery, not the tag strings themselves.
+  verified product facts. Also store a normalized exact-match `image_tag_terms`
+  array beside the JSON tags and index it with PostgreSQL GIN; a B-tree scope
+  index covers tenant and active model versions. Qdrant stores the resulting
+  vector and tag-model version needed for retrieval/recovery, not the tag
+  strings themselves.
 - The visual-tag model is selected platform-wide and recorded on each reindex
   job and index row. A change to either the embedding model or tag model makes
   prior vectors ineligible for active visual search until reindexed. Search
@@ -429,6 +442,10 @@ returns Qdrant credentials or provider credentials.
 - [x] Strong direct GIS matches avoid provider embedding and image Qdrant lookup.
   Weak or empty unfiltered product results can use a same-model text embedding;
   GIS confirms every displayed record.
+- [ ] Exact visual-tag matches return only matching products, use the
+  tenant/active-model tag index, skip query embedding and Qdrant, and hydrate
+  current records through GIS. Local implementation and six focused tests pass;
+  production latency remains unmeasured.
 - [x] Image-derived visual tags and bounded GIS catalog metadata are embedded
   together. Tag values stay in tenant-scoped PostgreSQL; a metadata change
   updates the GIS image version and makes the product eligible to reindex.
@@ -455,7 +472,8 @@ image-derived tags to the embedding input and item history. The standalone
 FaroAI product-search route uses the tenant's own GIS MCP credential and signed
 tenant context; it does not require a GIS browser login. If GIS actor context is
 supplied, GIS Product View is checked. Migration 030 adds tag model and tag data
-columns and is applied locally. Gateway and Backoffice builds, Python compilation,
-API live/ready health, Backoffice tenant page, and AI readiness checks passed.
-No provider inference, live GIS relevance test, production deployment or push
-is included. See the 2026-12-08 change log for details.
+columns; migration 031 adds exact tag lookup support and backfills existing tag
+terms locally. Six focused tag tests pass; Python compilation and local AI-service
+health passed. A local lookup found three exact `faceted` tag matches. No provider
+inference, live GIS hydration timing, production deployment or push is included.
+The full test suite is not green yet; see the 2026-12-10 change log for results.

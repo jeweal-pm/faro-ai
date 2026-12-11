@@ -91,7 +91,7 @@
 
 | # | Prompt |
 |---:|---|
-| 01 | `custom orders` |
+| 01 | `custom orders` ( Show all ) |
 | 02 | `custom orders pending` |
 | 03 | `custom orders completed` |
 | 04 | `custom orders overdue` |
@@ -134,6 +134,7 @@
 
 | # | Prompt |
 |---:|---|
+|  | `exchange`  (show same exchange transactions ) |
 | 01 | `exchange transactions` |
 | 02 | `exchange transactions today` |
 | 03 | `exchange transactions this month` |
@@ -177,6 +178,7 @@
 
 | # | Prompt |
 |---:|---|
+|  | `refund` ( same refund transactions ) |
 | 01 | `refund transactions` |
 | 02 | `refunds today` |
 | 03 | `refunds yesterday` |
@@ -220,7 +222,7 @@
 
 | # | Prompt |
 |---:|---|
-| 01 | `reservations` |
+| 01 | `reservations`  ( show all )|
 | 02 | `reservations today` |
 | 03 | `reservations this month` |
 | 04 | `reservations pending` |
@@ -263,6 +265,7 @@
 
 | # | Prompt |
 |---:|---|
+|  | `receipts`  ( show all ) |
 | 01 | `receipts today` |
 | 02 | `receipts this month` |
 | 03 | `recent receipts` |
@@ -305,7 +308,8 @@
 
 | # | Prompt |
 |---:|---|
-| 01 | `repair orders` |
+   | `repair`( show all ) |
+| 01 | `repair orders` ( show all )|
 | 02 | `repairs today` |
 | 03 | `repairs this month` |
 | 04 | `repairs pending` |
@@ -515,7 +519,7 @@
 
 | # | Prompt |
 |---:|---|
-| 01 | `gift cards` |
+| 01 | `gift cards`|
 | 02 | `gift cards active` |
 | 03 | `gift cards expired` |
 | 04 | `gift cards unused` |
@@ -557,6 +561,7 @@
 
 | # | Prompt |
 |---:|---|
+   | `appointments` (show all) |
 | 01 | `appointments today` |
 | 02 | `appointments tomorrow` |
 | 03 | `appointments this week` |
@@ -641,6 +646,7 @@
 
 | # | Prompt |
 |---:|---|
+| 01 | `stock` ( show all )|
 | 01 | `stock {sku}` |
 | 02 | `stock for {product}` |
 | 03 | `inventory {sku}` |

@@ -115,8 +115,10 @@ def is_compact_catalog_probe(message: str) -> bool:
         return False
     if any(not re.fullmatch(r"[a-z0-9]+|[ก-๙]+", token) for token in tokens):
         return False
+    # Keep short module typos such as "op" eligible for the supported-prompt
+    # suggestions instead of sending them down the product-catalog fast path.
     return max((_score(query, item["aliases"]) for item in _PROMPTS
-                if item["module"] != "products"), default=0.0) < 0.8
+                if item["module"] != "products"), default=0.0) < 0.62
 
 
 def suggest_entity_role_prompts(

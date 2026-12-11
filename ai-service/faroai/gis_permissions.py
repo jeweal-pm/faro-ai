@@ -13,11 +13,17 @@ from .short_prompts import (
     parse_short_product_price,
 )
 from .exchange_prompts import parse_exchange_prompt
+from .pos_menu_prompts import match_pos_menu_prompt
 
 
-GIS_VIEW_MODULES = frozenset({"Inventory", "Product", "Customer", "Analytical_reports", "Exchange"})
+GIS_VIEW_MODULES = frozenset({
+    "Inventory", "Product", "Customer", "Analytical_reports", "Exchange", "Custom", "POS",
+    "Refund", "Reserve", "Receive", "Repair", "Wishlist", "Quotation", "Gift Card", "Quickview",
+    "Appointment", "Zone",
+})
 GIS_VIEW_MODULE_BY_PROMPT_ROUTE = {
     "po_read": "Inventory",
+    "po_outstanding": "Inventory",
     "unsupported_po_outstanding": "Inventory",
     "product_price": "Product",
     "birthday_read": "Customer",
@@ -51,21 +57,25 @@ def gis_view_module_for_prompt(message: str) -> str | None:
     text = " ".join(message.split())
     if not text:
         return None
+    # A product-price query can contain report-like words ("item") and must
+    # stay in Product before broader sales-report detection.
+    if parse_short_product_price(text):
+        return "Product"
+    # Explicit sales report phrases must outrank POS/Quickview words inside
+    # report names (for example, "sales by stock aging").
+    if detect_sales_report_type(text):
+        return "Analytical_reports"
+    menu_prompt = match_pos_menu_prompt(text)
+    if menu_prompt:
+        return str(menu_prompt["view_module"])
     if parse_exchange_prompt(text) is not None:
         return "Exchange"
     if re.search(r"\bSelected shopping preferences:", text, re.IGNORECASE):
-        return "Product"
-    # A recognized product-price form is more specific than report aliases such
-    # as the word "item"; otherwise "item {name} price" can be mistaken for a
-    # sales-by-item report and checked against the wrong GIS module.
-    if parse_short_product_price(text):
         return "Product"
     # An explicit PO module token wins over overlapping words (for example,
     # ``born po`` where Born is a supplier name, not a birthday request).
     if expand_short_po_prompt(text) or is_po_outstanding_request(text) or _PO_TERMS.search(text):
         return "Inventory"
-    if detect_sales_report_type(text):
-        return "Analytical_reports"
     if expand_short_birthday_prompt(text) or _BIRTHDAY_TERMS.search(text):
         return "Customer"
     if _PRODUCT_TERMS.search(text):
@@ -88,7 +98,9 @@ def authorize_gis_module_view(tenant_id: str, connection: dict[str, Any], module
     if module not in GIS_VIEW_MODULES or connection.get("integration_key", "gis") != "gis":
         return False
     if not connection.get("actor_context"):
-        return False
+        # Missing identity cannot prove either access or denial. Keep this
+        # distinct from a valid GIS actor whose current role lacks View.
+        return None
     preflight_tool = "authorize_gis_module_view"
     connection_with_preflight = dict(connection)
     # This non-data control operation is server-only and is never offered to Jev.

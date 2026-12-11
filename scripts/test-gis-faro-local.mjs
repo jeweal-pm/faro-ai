@@ -6,14 +6,16 @@
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import readline from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
+import { pathToFileURL } from 'node:url';
 
 const LOGIN_URL = process.env.GIS_LOGIN_URL || 'http://localhost:5003/login';
 const FARO_URL = process.env.GIS_FARO_URL || 'http://localhost:5003/app/faro-test?farotest=true';
 const PROMPTS = (process.env.FARO_TEST_PROMPTS || 'ham po|ham pending po|ham approved po|born po|po out stand|po')
   .split('|').map((value) => value.trim()).filter(Boolean);
+const PROMPT_DELAY_MS = Math.min(10000, Math.max(0, Number.parseInt(process.env.FARO_TEST_PROMPT_DELAY_MS || '1500', 10) || 0));
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -126,10 +128,23 @@ async function waitFor(cdp, expression, label, timeoutMs = 30000) {
   throw new Error(`Timed out waiting for ${label}`);
 }
 
+export function classifyAnswerKind(value) {
+  const answer = String(value || '').toLowerCase();
+  if (/did you mean|couldn't match|could not match/.test(answer)) return 'prompt-suggestions';
+  if (/your gis (?:role|user) does not have .*view permission|permission (?:was )?denied|access denied|not authorized|not authorised|forbidden/.test(answer)) return 'permission-error';
+  if (/\b(?:lookup|search|tool)\b.{0,40}\bnot enabled\b|\bnot enabled yet\b|approve (?:the )?(?:gis )?mcp tool|tenant (?:gis )?tool approval (?:is )?(?:missing|required)/.test(answer)) return 'tool-approval-error';
+  if (/no gis supplier matched/.test(answer)) return 'supplier-not-found';
+  if (/no purchase orders? (?:were )?found/.test(answer)) return 'no-purchase-orders';
+  if (/found \d+ purchase order/.test(answer)) return 'purchase-orders-found';
+  if (/no (?:matching )?(?:records?|results?|data)|nothing (?:was )?found/.test(answer)) return 'no-records';
+  if (/could not|unavailable|failed|error/.test(answer)) return 'service-error';
+  return answer ? 'answer-present' : 'no-answer';
+}
+
 async function main() {
-  const store = await ask('GIS store name', 'demo3');
-  const email = await ask('GIS email', 's@s.com');
-  const password = await askHidden('GIS password (input hidden): ');
+  const store = process.env.FARO_TEST_GIS_STORE || await ask('GIS store name', 'demo3');
+  const email = process.env.FARO_TEST_GIS_EMAIL || await ask('GIS email', 's@s.com');
+  const password = process.env.FARO_TEST_GIS_PASSWORD || await askHidden('GIS password (input hidden): ');
   if (!store || !email || !password) throw new Error('Store, email, and password are required.');
 
   const profileDir = await mkdtemp(join(tmpdir(), 'gis-faro-local-'));
@@ -169,7 +184,7 @@ async function main() {
       if (/faroai-chat|faroai-customer-birthday|store-login/i.test(url)) {
         const path = (() => { try { return new URL(url).pathname; } catch { return ''; } })();
         const origin = (() => { try { return new URL(url).origin; } catch { return ''; } })();
-        const entry = { origin, path, status: 'pending', summary: null };
+        const entry = { origin, path, status: 'pending', summary: null, bodyCaptured: false };
         requestIds.set(event.requestId, entry);
         requests.push(entry);
       }
@@ -187,27 +202,52 @@ async function main() {
         const body = JSON.parse(raw);
         const data = body?.data && typeof body.data === 'object' ? body.data : body;
         const answer = String(data?.answer || body?.answer || '').toLowerCase();
+        const menuRecords = data?.pos_menu_records && typeof data.pos_menu_records === 'object' ? data.pos_menu_records : null;
+        const menuRows = Array.isArray(menuRecords?.rows) ? menuRecords.rows : Array.isArray(menuRecords) ? menuRecords : [];
+        const menuTotal = Number.isInteger(menuRecords?.total) ? menuRecords.total : null;
+        const exchange = data?.exchange_transactions && typeof data.exchange_transactions === 'object' ? data.exchange_transactions : null;
+        const exchangeRows = Array.isArray(exchange?.transactions) ? exchange.transactions : [];
+        const exchangePagination = exchange?.pagination && typeof exchange.pagination === 'object' ? exchange.pagination : null;
+        const answerCount = answer.match(/\bfound\s+(\d+)\b/i);
         entry.summary = {
           topKeys: Object.keys(body || {}).slice(0, 10),
           dataKeys: Object.keys(data || {}).slice(0, 12),
+          success: typeof data?.success === 'boolean' ? data.success : null,
           productCount: Array.isArray(data?.products) ? data.products.length : null,
+          productTotal: Number.isInteger(data?.search?.resultCount) ? data.search.resultCount : null,
+          posMenuModule: typeof menuRecords?.module === 'string' ? menuRecords.module : null,
+          posMenuResultPresent: Boolean(menuRecords),
+          posMenuRowCount: menuRecords ? menuRows.length : null,
+          posMenuTotal: menuTotal,
+          posMenuErrorCode: typeof menuRecords?.error_code === 'string' ? menuRecords.error_code : null,
+          exchangeResultPresent: Boolean(exchange),
+          exchangeRowCount: exchange ? exchangeRows.length : null,
+          exchangeTotal: Number.isInteger(exchangePagination?.total_transactions) ? exchangePagination.total_transactions : null,
+          exchangePageNumber: Number.isInteger(exchangePagination?.page) ? exchangePagination.page : null,
+          exchangePageTotal: Number.isInteger(exchangePagination?.total_pages) ? exchangePagination.total_pages : null,
+          exchangeErrorCode: typeof exchange?.error_code === 'string' ? exchange.error_code : null,
+          answerCount: answerCount ? Number(answerCount[1]) : null,
+          promptSuggestionCount: Array.isArray(data?.prompt_suggestions) ? data.prompt_suggestions.length : null,
           purchaseOrderCount: Array.isArray(data?.purchase_orders) ? data.purchase_orders.length : null,
           purchaseOrderTotal: Number.isInteger(data?.purchase_orders?.total) ? data.purchase_orders.total : null,
           purchaseOrderRows: Array.isArray(data?.purchase_orders?.rows) ? data.purchase_orders.rows.length : null,
           outstandingPoCount: Array.isArray(data?.outstanding_purchase_orders) ? data.outstanding_purchase_orders.length : null,
+          outstandingPoTotal: Number.isInteger(data?.outstanding_purchase_orders?.total) ? data.outstanding_purchase_orders.total : null,
           intent: typeof data?.intent === 'string' ? data.intent : null,
           decisionUsed: typeof data?.decision_used === 'boolean' ? data.decision_used : null,
           baseSkill: typeof data?.base_skill === 'string' ? data.base_skill : null,
           searchKeys: data?.search && typeof data.search === 'object' ? Object.keys(data.search).slice(0, 8) : [],
           correlationId: body?.correlation_id || data?.correlation_id || null,
-          answerKind: /no gis supplier matched/.test(answer) ? 'supplier-not-found'
-            : /no purchase orders? (?:were )?found/.test(answer) ? 'no-purchase-orders'
-              : /found \d+ purchase order/.test(answer) ? 'purchase-orders-found'
-                : /could not|unavailable|failed/.test(answer) ? 'service-error'
-                  : answer ? 'answer-present' : 'no-answer',
-          errorCode: body?.error || body?.code || null,
+          answerKind: classifyAnswerKind(answer),
+          errorCode: typeof (body?.error || data?.error || data?.code) === 'string'
+            ? (body?.error || data?.error || data?.code) : null,
         };
       } catch { /* Non-JSON, preflight, or unavailable response bodies are omitted. */ }
+      finally { entry.bodyCaptured = true; }
+    });
+    cdp.on('Network.loadingFailed', (event) => {
+      const entry = requestIds.get(event.requestId);
+      if (entry) { entry.status = 'failed'; entry.bodyCaptured = true; }
     });
 
     await cdp.send('Page.navigate', { url: LOGIN_URL });
@@ -237,10 +277,20 @@ async function main() {
     })()`);
     await evaluate(cdp, `document.querySelector('.login-page-right-col-form-login-btn span')?.click()`);
 
-    // Wait for the normal store-login/authentication redirect; never inspect or print tokens.
-    await waitFor(cdp, `!!localStorage.getItem('UserToken')`, 'GIS session token', 30000).catch(() => null);
+    // A previous isolated test can leave a server-side single-session lock even
+    // after its temporary browser profile is removed. Honor GIS's visible wait
+    // window, then retry the same login once; never accept another session.
+    await waitFor(cdp, `!!localStorage.getItem('UserToken')`, 'GIS session token', 90000).catch(() => null);
+    let loginState = await evaluate(cdp, `({url: location.href, text: (document.body?.innerText || '').slice(0, 1200), authenticated: !!localStorage.getItem('UserToken')})`);
+    if (!loginState?.authenticated && /another session is already logged in/i.test(loginState?.text || '')) {
+      const waitMatch = loginState.text.match(/\((\d+)s left\)|Please wait:\s*(\d+)s/i);
+      const secondsLeft = Number(waitMatch?.[1] || waitMatch?.[2] || 0);
+      if (secondsLeft > 0) await sleep(Math.min((secondsLeft + 2) * 1000, 65000));
+      await evaluate(cdp, `document.querySelector('.login-page-right-col-form-login-btn span')?.click()`);
+      await waitFor(cdp, `!!localStorage.getItem('UserToken')`, 'GIS session after single-session wait', 60000).catch(() => null);
+    }
     await sleep(500);
-    const loginState = await evaluate(cdp, `({url: location.href, text: (document.body?.innerText || '').slice(0, 1200), authenticated: !!localStorage.getItem('UserToken')})`);
+    loginState = await evaluate(cdp, `({url: location.href, text: (document.body?.innerText || '').slice(0, 1200), authenticated: !!localStorage.getItem('UserToken')})`);
     if (!loginState?.authenticated) {
       console.log(`Login did not establish a GIS session. Visible page: ${String(loginState?.text || '').replace(/\s+/g, ' ').trim().slice(0, 500)}`);
       console.log(`Login request: ${requests.filter((item) => /store-login/i.test(item.path)).map((item) => item.status).join(', ') || 'not observed'}`);
@@ -282,7 +332,8 @@ async function main() {
       while (requests.length <= startIndex && Date.now() < requestDeadline) await sleep(100);
       const responseDeadline = Date.now() + 75000;
       while (Date.now() < responseDeadline) {
-        const pending = requests.slice(startIndex).some((item) => item.status === 'pending');
+        const promptRequests = requests.slice(startIndex);
+        const pending = promptRequests.some((item) => item.status === 'pending' || !item.bodyCaptured);
         const loading = await evaluate(cdp, `!!document.querySelector('.faro-test-ui__loading')`).catch(() => true);
         if (!pending && !loading && requests.length > startIndex) break;
         await sleep(250);
@@ -297,8 +348,9 @@ async function main() {
         const headings = [...main.querySelectorAll('h1, h2, h3')].map((el) => el.innerText.trim()).filter(Boolean).slice(-5);
         return { tables, cards, emptyState, hasAlert, headings };
       })()`);
-      const promptRequests = requests.slice(startIndex).map((item) => `${item.origin}${item.path}=${item.status}${item.summary ? ` ${JSON.stringify(item.summary)}` : ''}`).join('\n  ') || 'no FARO request observed';
-      console.log(`\nPrompt: ${prompt}\nRequests:\n  ${promptRequests}\nVisible headings: ${result.headings.join(' | ') || '(none)'}\nTable rows: ${result.tables.map((table) => table.rows).join(', ') || 'none'}; cards: ${result.cards}; empty state: ${result.emptyState}; alert shown: ${result.hasAlert}${result.tables.length ? `\nTable headers: ${JSON.stringify(result.tables.map((table) => table.headers))}` : ''}`);
+      const promptRequests = requests.slice(startIndex).map((item) => `${item.origin}${item.path}=${item.status}${item.summary ? ` ${JSON.stringify(item.summary)}` : ' body not captured'}`).join('\n  ') || 'no FARO request observed';
+      console.log(`\nPrompt: ${prompt}\nRequests:\n  ${promptRequests}\nVisible headings: ${result.headings.join(' | ') || '(none)'}\nTable rows: ${result.tables.length ? result.tables.map((table) => table.rows).join(', ') : 'none'}; cards: ${result.cards}; empty state: ${result.emptyState}; alert shown: ${result.hasAlert}${result.tables.length ? `\nTable headers: ${JSON.stringify(result.tables.map((table) => table.headers))}` : ''}`);
+      if (PROMPT_DELAY_MS > 0) await sleep(PROMPT_DELAY_MS);
     }
   } finally {
     cdp?.close();
@@ -308,7 +360,9 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(`Local GIS FARO test stopped: ${error.message}`);
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().catch((error) => {
+    console.error(`Local GIS FARO test stopped: ${error.message}`);
+    process.exitCode = 1;
+  });
+}

@@ -87,6 +87,27 @@ def _catalog_embedding_text(metadata: Any) -> str:
     return text[:240].rstrip()
 
 
+def _normalized_image_tag_terms(image_tags: Any) -> list[str]:
+    """Build bounded case-insensitive exact-match terms for the indexed tags."""
+    if not isinstance(image_tags, dict):
+        return []
+    terms: list[str] = []
+    seen: set[str] = set()
+    for values in image_tags.values():
+        if not isinstance(values, list):
+            continue
+        for raw in values:
+            if not isinstance(raw, str):
+                continue
+            normalized = unicodedata.normalize("NFKC", raw)
+            normalized = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", normalized)
+            normalized = re.sub(r"\s+", " ", normalized).strip().lower()[:64]
+            if normalized and normalized not in seen:
+                seen.add(normalized)
+                terms.append(normalized)
+    return terms
+
+
 def _gateway_request(path: str, payload: dict[str, Any], timeout: float = 20) -> dict[str, Any]:
     if len(settings.internal_secret) < 32:
         raise ValueError("worker_internal_auth_unavailable")
@@ -359,14 +380,19 @@ def _recover_ambiguous_image(job: dict[str, Any]) -> bool:
         cur.execute("BEGIN")
         if point and (point.payload or {}).get("image_version") == item["image_version"] \
                 and (point.payload or {}).get("tag_model_id") == job.get("tag_model_id"):
+            image_tags = item.get("image_tags") or {}
             cur.execute("""INSERT INTO tenant_product_image_indexes
-                (tenant_id,product_id,sku,image_version,embedding_model,tag_model_id,image_tags,vector_collection,vector_point_id)
-                VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s::uuid) ON CONFLICT(tenant_id,product_id,embedding_model)
+                (tenant_id,product_id,sku,image_version,embedding_model,tag_model_id,image_tags,image_tag_terms,
+                 vector_collection,vector_point_id)
+                VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s::text[],%s,%s::uuid)
+                ON CONFLICT(tenant_id,product_id,embedding_model)
                 DO UPDATE SET sku=EXCLUDED.sku,image_version=EXCLUDED.image_version,
                     tag_model_id=EXCLUDED.tag_model_id,image_tags=EXCLUDED.image_tags,
+                    image_tag_terms=EXCLUDED.image_tag_terms,
                     vector_collection=EXCLUDED.vector_collection,vector_point_id=EXCLUDED.vector_point_id,indexed_at=now()""",
                 (job["tenant_id"], item["product_id"], item["sku"], item["image_version"], model_id,
-                 job.get("tag_model_id") or "", json.dumps(item.get("image_tags") or {}), collection, point_id))
+                 job.get("tag_model_id") or "", json.dumps(image_tags), _normalized_image_tag_terms(image_tags),
+                 collection, point_id))
             cur.execute("UPDATE tenant_product_image_reindex_items SET status='completed',updated_at=now() WHERE tenant_id=%s AND job_id=%s AND id=%s",
                 (job["tenant_id"], job["id"], item["id"]))
             cur.execute("UPDATE tenant_product_image_reindex_jobs SET completed_images=completed_images+1,updated_at=now() WHERE tenant_id=%s AND id=%s",
@@ -425,13 +451,16 @@ def _process_queued_image(job: dict[str, Any]) -> None:
         with closing(connection()) as conn, conn.cursor() as cur:
             cur.execute("BEGIN")
             cur.execute("""INSERT INTO tenant_product_image_indexes
-                (tenant_id,product_id,sku,image_version,embedding_model,tag_model_id,image_tags,vector_collection,vector_point_id)
-                VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s::uuid) ON CONFLICT(tenant_id,product_id,embedding_model)
+                (tenant_id,product_id,sku,image_version,embedding_model,tag_model_id,image_tags,image_tag_terms,
+                 vector_collection,vector_point_id)
+                VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s::text[],%s,%s::uuid)
+                ON CONFLICT(tenant_id,product_id,embedding_model)
                 DO UPDATE SET sku=EXCLUDED.sku,image_version=EXCLUDED.image_version,
                     tag_model_id=EXCLUDED.tag_model_id,image_tags=EXCLUDED.image_tags,
+                    image_tag_terms=EXCLUDED.image_tag_terms,
                     vector_collection=EXCLUDED.vector_collection,vector_point_id=EXCLUDED.vector_point_id,indexed_at=now()""",
                 (tenant_id, item["product_id"], item["sku"], item["image_version"], model_id, tag_model_id,
-                 json.dumps(visual_tags), collection, point_id))
+                 json.dumps(visual_tags), _normalized_image_tag_terms(visual_tags), collection, point_id))
             cur.execute("""UPDATE tenant_product_image_reindex_items SET image_tags=%s::jsonb,status='completed',updated_at=now()
                 WHERE tenant_id=%s AND job_id=%s AND id=%s AND status='embedding'""",
                 (json.dumps(visual_tags), tenant_id, job_id, item_id))

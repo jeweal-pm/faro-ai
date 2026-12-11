@@ -99,6 +99,11 @@ class GisViewPermissionTests(unittest.TestCase):
         self.assertEqual(gis_view_module_for_prompt("Show Ham pending POs"), "Inventory")
         self.assertEqual(gis_view_module_for_prompt("Who has a birthday in February?"), "Customer")
         self.assertEqual(gis_view_module_for_prompt("Sales by SKU"), "Analytical_reports")
+        self.assertEqual(gis_view_module_for_prompt("sales by stock aging"), "Analytical_reports")
+
+    def test_pos_appointment_and_zone_use_their_actual_route_permission_modules(self):
+        self.assertEqual(gis_view_module_for_prompt("appointments"), "Appointment")
+        self.assertEqual(gis_view_module_for_prompt("zones"), "Zone")
 
     def test_gis_actor_assertion_is_relayed_as_opaque_header(self):
         tenant = "2eacbf44-65c4-4d34-89b4-36625cd7d606"

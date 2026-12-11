@@ -53,6 +53,7 @@ from .short_prompts import (expand_short_birthday_prompt, expand_short_po_prompt
                             parse_po_approval_help_target, parse_short_po_supplier_query)
 from .prompt_matching import (is_compact_catalog_probe, suggest_product_empty_result_prompts,
                               suggest_prompts)
+from .pos_menu_prompts import match_pos_menu_prompt
 from .settings import settings
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -111,6 +112,7 @@ _PRODUCT_IMAGE_TEXT_QUERY_CACHE: OrderedDict[str, tuple[float, list[float]]] = O
 _PRODUCT_IMAGE_TEXT_QUERY_CACHE_LOCK = threading.Lock()
 _PRODUCT_IMAGE_TEXT_QUERY_CACHE_TTL_SECONDS = 300
 _PRODUCT_IMAGE_TEXT_QUERY_CACHE_MAX_ENTRIES = 128
+_PRODUCT_IMAGE_EXACT_TAG_RESULT_LIMIT = 10
 
 
 @app.exception_handler(RequestValidationError)
@@ -204,7 +206,10 @@ class GisModuleAuthorizationRequest(BaseModel):
     tenant_id: uuid.UUID
     correlation_id: str = Field(min_length=8, max_length=80, pattern=r"^[A-Za-z0-9._-]+$")
     mcp_connection: MCPConnectionConfig
-    module: Literal["Inventory", "Product", "Customer", "Analytical_reports"]
+    module: Literal[
+        "Inventory", "Product", "Customer", "Analytical_reports", "Exchange", "Custom", "POS",
+        "Refund", "Reserve", "Receive", "Repair", "Wishlist", "Quotation", "Gift Card", "Quickview",
+    ]
 
 
 class ProcurementAssistantRequest(BaseModel):
@@ -825,6 +830,48 @@ def _filter_status_message(language: str, fields: list[str], reason: str) -> str
     }[language]
 
 
+def _pos_menu_error_message(error: dict[str, Any], module: str, language: str) -> str:
+    code = error.get("error_code")
+    raw_fields = error.get("unsupported_filters")
+    fields = [clean_text(value, 80) for value in raw_fields[:8] if isinstance(value, str)] if isinstance(raw_fields, list) else []
+    field_text = ", ".join(fields)
+    if code == "gis_module_view_required":
+        return {
+            "en": f"Your GIS user does not have View permission for {module}; GIS returned no records.",
+            "th": f"ผู้ใช้ GIS นี้ไม่มีสิทธิ์ View สำหรับ {module} จึงไม่ได้รับรายการข้อมูลกลับมา",
+            "fr": f"Cet utilisateur GIS ne dispose pas du droit View pour {module} ; aucune donnée n’a été renvoyée.",
+        }[language]
+    if code == "gis_module_authorization_unavailable":
+        return {
+            "en": f"GIS could not verify this user's View permission for {module}. Please retry or contact the GIS administrator.",
+            "th": f"GIS ตรวจสอบสิทธิ์ View ของผู้ใช้สำหรับ {module} ไม่สำเร็จ กรุณาลองอีกครั้งหรือติดต่อผู้ดูแล GIS",
+            "fr": f"GIS n’a pas pu vérifier le droit View de cet utilisateur pour {module}. Réessayez ou contactez l’administrateur GIS.",
+        }[language]
+    if code == "unsupported_filter":
+        return {
+            "en": f"GIS cannot apply this {module} filter yet{': ' + field_text if field_text else ''}. I did not treat it as a zero-record result.",
+            "th": f"GIS ยังใช้ตัวกรองของ {module} นี้ไม่ได้{': ' + field_text if field_text else ''} จึงไม่สรุปว่าเป็นผลลัพธ์ 0 รายการ",
+            "fr": f"GIS ne peut pas encore appliquer ce filtre {module}{': ' + field_text if field_text else ''}. Aucun résultat nul n’est déduit.",
+        }[language]
+    if code == "location_filter_not_authorized":
+        return {
+            "en": "That location is outside this GIS user's available access scope; no location data was returned.",
+            "th": "ผู้ใช้ GIS นี้ไม่มีขอบเขตสิทธิ์สำหรับตำแหน่งที่ระบุ จึงไม่ได้ส่งข้อมูลของตำแหน่งนั้นกลับมา",
+            "fr": "Cet emplacement n’est pas dans le périmètre d’accès de cet utilisateur GIS ; aucune donnée n’a été renvoyée.",
+        }[language]
+    if code == "ambiguous_location":
+        return {
+            "en": "More than one accessible GIS location matches that name. Please specify the exact location.",
+            "th": "มีหลายตำแหน่งใน GIS ที่ตรงกับชื่อนี้ กรุณาระบุชื่อสาขาให้ชัดเจน",
+            "fr": "Plusieurs emplacements GIS accessibles correspondent à ce nom. Précisez l’emplacement exact.",
+        }[language]
+    return {
+        "en": f"GIS could not read {module} records right now. Please retry or contact the GIS administrator.",
+        "th": f"GIS อ่านข้อมูล {module} ไม่สำเร็จในขณะนี้ กรุณาลองอีกครั้งหรือติดต่อผู้ดูแล GIS",
+        "fr": f"GIS ne peut pas lire les données {module} pour le moment. Réessayez ou contactez l’administrateur GIS.",
+    }[language]
+
+
 def _local_product_filters(filters: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """Adapt verified GIS-style filters to fields in the local product catalog."""
     local: dict[str, Any] = {}
@@ -1034,6 +1081,80 @@ def _tenant_product_image_models(tenant_id: str) -> tuple[str, str] | None:
         return None
 
 
+def _normalize_product_image_tag_query(query: str) -> str | None:
+    normalized = unicodedata.normalize("NFKC", clean_text(query, 120))
+    normalized = re.sub(r"\s+", " ", normalized).strip().strip(".,!?;:").strip().lower()
+    if not normalized or len(normalized) > 64 or len(normalized.split()) > 8:
+        return None
+    return normalized
+
+
+def _exact_product_image_tag_candidates(
+    tenant_id: str, query: str,
+) -> tuple[tuple[str, str] | None, list[dict[str, Any]]]:
+    """Return exact active visual-tag hits from PostgreSQL without embedding the query."""
+    normalized_query = _normalize_product_image_tag_query(query)
+    if normalized_query is None:
+        return None, []
+
+    started_at = time.perf_counter()
+    try:
+        with closing(connection()) as conn, conn.cursor() as cur:
+            cur.execute("""WITH active_models AS (
+                    SELECT
+                        (SELECT setting_value->>'model_id' FROM platform_runtime_settings
+                            WHERE setting_key='product_image_embedding_model' LIMIT 1) AS embedding_model,
+                        (SELECT setting_value->>'model_id' FROM platform_runtime_settings
+                            WHERE setting_key='product_image_tag_model' LIMIT 1) AS tag_model_id
+                )
+                SELECT active_models.embedding_model, active_models.tag_model_id,
+                       matches.product_id, matches.sku
+                FROM active_models
+                LEFT JOIN LATERAL (
+                    SELECT i.product_id, i.sku
+                    FROM tenant_product_image_indexes i
+                    WHERE i.tenant_id=%s
+                      AND i.embedding_model=active_models.embedding_model
+                      AND i.tag_model_id=active_models.tag_model_id
+                      AND i.image_tag_terms @> %s::text[]
+                    ORDER BY i.indexed_at DESC, i.product_id
+                    LIMIT 10
+                ) matches ON TRUE""", (tenant_id, [normalized_query]))
+            rows = cur.fetchall()
+
+        first_row = rows[0] if rows else {}
+        embedding_model = first_row.get("embedding_model") if isinstance(first_row, dict) else None
+        tag_model_id = first_row.get("tag_model_id") if isinstance(first_row, dict) else None
+        selected_models = None
+        if (isinstance(embedding_model, str) and re.fullmatch(r"[a-zA-Z0-9._/-]{1,100}", embedding_model)
+                and isinstance(tag_model_id, str) and re.fullmatch(r"[a-zA-Z0-9._/-]{1,100}", tag_model_id)):
+            selected_models = embedding_model, tag_model_id
+
+        candidates: list[dict[str, Any]] = []
+        seen_product_ids: set[str] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            product_id, sku = row.get("product_id"), row.get("sku")
+            if (not isinstance(product_id, str) or not product_id or product_id in seen_product_ids
+                    or not isinstance(sku, str) or not sku.strip()):
+                continue
+            seen_product_ids.add(product_id)
+            candidates.append({"product_id": product_id, "sku": sku.strip()[:120], "score": 1.0})
+
+        logger.info(json.dumps({
+            "event": "product_image_exact_tag_lookup_completed",
+            "tenant_id": tenant_id,
+            "elapsed_ms": round((time.perf_counter() - started_at) * 1000),
+            "candidate_count": len(candidates),
+        }))
+        return selected_models, candidates
+    except Exception as error:
+        logger.warning(json.dumps({"event": "product_image_exact_tag_lookup_failed", "tenant_id": tenant_id,
+                                   "error_type": type(error).__name__}))
+        return None, []
+
+
 def _embed_product_search_image(tenant_id: str, model_id: str, media_type: str, image: bytes) -> list[float] | None:
     if len(settings.internal_secret) < 32:
         raise HTTPException(status_code=503, detail="image_search_unavailable")
@@ -1228,33 +1349,51 @@ def _product_image_candidates(
 def _search_indexed_products_by_text(
     tenant_id: str, query: str, credit_reserved: bool,
     dispatch_state: dict[str, bool] | None = None,
+    selected_models: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """Find tenant-scoped visual candidates from an approved product query."""
     result: dict[str, Any] = {"candidates": [], "dispatched": False}
-    selected_models = _tenant_product_image_models(tenant_id)
+    selected_models = selected_models or _tenant_product_image_models(tenant_id)
     if not selected_models:
         return result
     model_id, tag_model_id = selected_models
+    embedding_started_at = time.perf_counter()
     query_vector, result["dispatched"] = _embed_product_search_text(
         tenant_id, model_id, query, credit_reserved,
     )
+    embedding_elapsed_ms = round((time.perf_counter() - embedding_started_at) * 1000)
     if dispatch_state is not None and result["dispatched"]:
         dispatch_state["dispatched"] = True
     if query_vector is None:
+        logger.info(json.dumps({"event": "product_image_text_search_completed", "tenant_id": tenant_id,
+                                "embedding_ms": embedding_elapsed_ms, "qdrant_ms": 0,
+                                "candidate_count": 0, "dispatched": bool(result["dispatched"])}))
         return result
+    qdrant_started_at = time.perf_counter()
     try:
         candidates = _product_image_candidates(tenant_id, model_id, tag_model_id, query_vector, limit=12)
     except Exception as error:
         logger.warning(json.dumps({"event": "product_image_text_vector_search_failed", "tenant_id": tenant_id,
-                                   "error_type": type(error).__name__}))
+                                   "error_type": type(error).__name__,
+                                   "qdrant_ms": round((time.perf_counter() - qdrant_started_at) * 1000)}))
+        logger.info(json.dumps({"event": "product_image_text_search_completed", "tenant_id": tenant_id,
+                                "embedding_ms": embedding_elapsed_ms,
+                                "qdrant_ms": round((time.perf_counter() - qdrant_started_at) * 1000),
+                                "candidate_count": 0, "dispatched": bool(result["dispatched"])}))
         return result
     result["candidates"] = candidates
+    logger.info(json.dumps({"event": "product_image_text_search_completed", "tenant_id": tenant_id,
+                            "embedding_ms": embedding_elapsed_ms,
+                            "qdrant_ms": round((time.perf_counter() - qdrant_started_at) * 1000),
+                            "candidate_count": len(candidates),
+                            "dispatched": bool(result["dispatched"])}))
     return result
 
 
 def _hydrate_indexed_product_candidates(
     tenant_id: str, source: dict[str, Any], candidates: list[dict[str, Any]],
     lang: str, filters: dict[str, Any], existing_products: list[dict[str, Any]],
+    max_candidates: int = 4,
 ) -> list[dict[str, Any]]:
     """Hydrate only missing vector candidates and accept exact GIS product IDs."""
     if filters or not candidates or "search_products" not in (source.get("allowed_tools") or []):
@@ -1266,7 +1405,7 @@ def _hydrate_indexed_product_candidates(
     # Normal GIS results already provide authoritative records for these IDs;
     # avoid extra MCP calls for them and hydrate only a small missing top set.
     bounded_candidates = [candidate for candidate in candidates
-                          if candidate.get("product_id") not in existing_ids][:4]
+                          if candidate.get("product_id") not in existing_ids][:max(1, min(10, max_candidates))]
     if not bounded_candidates:
         return []
 
@@ -1288,9 +1427,11 @@ def _hydrate_indexed_product_candidates(
             return product
         return None
 
+    started_at = time.perf_counter()
     executor = ThreadPoolExecutor(max_workers=min(4, len(bounded_candidates)))
-    futures = [executor.submit(hydrate, candidate) for candidate in bounded_candidates]
-    hydrated: list[dict[str, Any]] = []
+    futures = {executor.submit(hydrate, candidate): index
+               for index, candidate in enumerate(bounded_candidates)}
+    hydrated_by_rank: dict[int, dict[str, Any]] = {}
     try:
         for future in as_completed(futures, timeout=10):
             try:
@@ -1298,12 +1439,16 @@ def _hydrate_indexed_product_candidates(
             except Exception:
                 product = None
             if product is not None:
-                hydrated.append(product)
+                hydrated_by_rank[futures[future]] = product
     except TimeoutError:
         logger.warning(json.dumps({"event": "product_image_text_candidate_hydration_timed_out",
                                    "tenant_id": tenant_id}))
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
+    hydrated = [hydrated_by_rank[index] for index in sorted(hydrated_by_rank)]
+    logger.info(json.dumps({"event": "product_image_candidate_hydration_completed", "tenant_id": tenant_id,
+                            "candidate_count": len(bounded_candidates), "hydrated_count": len(hydrated),
+                            "elapsed_ms": round((time.perf_counter() - started_at) * 1000)}))
     return hydrated
 
 
@@ -4556,7 +4701,8 @@ def chat(request: ChatRequest) -> dict[str, Any]:
     # execution still checks tenant tool grants and GIS actor permissions.
     # Natural-language requests and recognized short forms keep their routes.
     compact_known = (
-        is_bare_po_module_prompt(message)
+        bool(match_pos_menu_prompt(message))
+        or is_bare_po_module_prompt(message)
         or bool(expand_short_po_prompt(message))
         or parse_compact_po_list_status(message)[0]
         or is_po_outstanding_request(message)
@@ -4625,6 +4771,21 @@ def chat(request: ChatRequest) -> dict[str, Any]:
     required_module = gis_view_module_for_prompt(route_message)
     if is_sales_overview_prompt(route_message) or requested_sales_page_type:
         required_module = "Analytical_reports"
+    # When the caller supplied a signed GIS actor, resolve View access before
+    # sending the prompt to Jev or selecting a data route. A missing assertion
+    # is handled by the route-specific checks below so standalone tenant
+    # product search can retain its narrow service-credential path.
+    if required_module and preauthorized_module != required_module:
+        actor_gis_source = next((source for source in sources
+                                if source.get("integration_key") == "gis"
+                                and source.get("actor_context")), None)
+        if actor_gis_source:
+            authorization = authorize_gis_module_view(tenant_id, actor_gis_source, required_module)
+            if authorization is None:
+                raise HTTPException(status_code=503, detail="gis_module_authorization_unavailable")
+            if not authorization:
+                raise HTTPException(status_code=403, detail="gis_module_view_required")
+            preauthorized_module = required_module
     image_query_skus: list[str] = []
     for item in image_query_candidates:
         sku = item.get("sku")
@@ -4648,7 +4809,11 @@ def chat(request: ChatRequest) -> dict[str, Any]:
             catalog_probe=catalog_probe,
             forced_sales_report_type=requested_sales_page_type,
         )
-    if required_module:
+    # A missing tenant-approved tool is a local configuration result. Do not
+    # call GIS's permission preflight when the route has already established
+    # that no data tool can be invoked; a broken MCP connection must not mask
+    # the actionable tool-approval message with a generic 503.
+    if required_module and route.get("intent") != "pos_menu_tool_unavailable":
         gis_source = next((source for source in sources
                            if str(source.get("id") or source.get("source_id")) == route.get("source_id")
                            and source.get("integration_key") == "gis"), None)
@@ -4674,6 +4839,18 @@ def chat(request: ChatRequest) -> dict[str, Any]:
                 raise HTTPException(status_code=503, detail="gis_module_authorization_unavailable")
             if not authorization:
                 raise HTTPException(status_code=403, detail="gis_module_view_required")
+    if route.get("intent") == "pos_menu_tool_unavailable":
+        module_name = clean_text(str(route.get("module") or "GIS menu"), 60)
+        required_tool = clean_text(str(route.get("required_tool") or ""), 80)
+        answer = {
+            "th": f"ยังค้นข้อมูล {module_name} ไม่ได้ เพราะ tenant นี้ยังไม่ได้อนุมัติเครื่องมือ GIS MCP {required_tool}",
+            "en": f"The {module_name} lookup is not enabled yet. Approve the GIS MCP tool {required_tool} for this tenant, then try again.",
+            "fr": f"La recherche {module_name} n’est pas activée. Autorisez l’outil MCP GIS {required_tool} pour ce tenant, puis réessayez.",
+        }[lang]
+        return {"answer": answer, "products": [], "pos_menu_records": None,
+                "search": None, "intent": "live", "sources": [], "suggestions": [],
+                "prompt_suggestions": [], "ai": False, "decision_used": False,
+                "learning_candidate_recorded": False}
     if route.get("intent") == "po_outstanding_unavailable":
         answer = {
             "th": "การค้น PO Outstanding ต้องเปิดใช้เครื่องมือ GIS search_outstanding_purchase_orders สำหรับ tenant นี้ก่อนค่ะ",
@@ -4914,7 +5091,44 @@ def chat(request: ChatRequest) -> dict[str, Any]:
         image_text_candidates: list[dict[str, Any]] = []
         image_text_products: list[dict[str, Any]] = []
         direct_product_query_satisfied = False
-        if image_query_used and not image_query_skus:
+        image_text_search_result: dict[str, Any] = {"candidates": [], "dispatched": False}
+        exact_tag_models: tuple[str, str] | None = None
+        exact_tag_candidates: list[dict[str, Any]] = []
+        exact_tag_lookup_started_at = time.perf_counter()
+        if (live_source and live_source.get("integration_key") == "gis"
+                and "search_products" in (live_source.get("allowed_tools") or [])
+                and route.get("intent") == "live" and route.get("tool") == "search_products"
+                and image_bytes is None and not search_filters):
+            exact_tag_models, exact_tag_candidates = _exact_product_image_tag_candidates(tenant_id, message)
+
+        if exact_tag_candidates:
+            # An exact full-tag hit is a deliberate narrow search. Skip generic
+            # GIS search and multimodal embedding so unrelated lexical/vector
+            # neighbors cannot inflate the result set.
+            image_text_candidates = exact_tag_candidates
+            direct_product_query_satisfied = True
+            try:
+                image_text_products = _hydrate_indexed_product_candidates(
+                    tenant_id, live_source, exact_tag_candidates, lang, search_filters, [],
+                    max_candidates=_PRODUCT_IMAGE_EXACT_TAG_RESULT_LIMIT,
+                )
+            except Exception as error:
+                logger.warning(json.dumps({"event": "product_image_exact_tag_hydration_failed",
+                                           "tenant_id": tenant_id, "error_type": type(error).__name__}))
+                image_text_products = []
+            live_result = {
+                "success": bool(image_text_products), "text": "",
+                "products": image_text_products, "products_valid": bool(image_text_products),
+                "sales_report": None, "supported_filter_fields": [],
+                "applied_filters": {}, "unmatched_filters": [],
+            }
+            logger.info(json.dumps({
+                "event": "product_image_exact_tag_search_completed", "tenant_id": tenant_id,
+                "candidate_count": len(exact_tag_candidates), "verified_count": len(image_text_products),
+                "elapsed_ms": round((time.perf_counter() - exact_tag_lookup_started_at) * 1000),
+                "embedding_dispatched": False,
+            }))
+        elif image_query_used and not image_query_skus:
             live_result = {"success": True, "text": "", "products": [], "products_valid": True,
                            "sales_report": None, "supported_filter_fields": [],
                            "applied_filters": {}, "unmatched_filters": []}
@@ -4928,17 +5142,17 @@ def chat(request: ChatRequest) -> dict[str, Any]:
                 "sales_report": None, "supported_filter_fields": [], "applied_filters": {}, "unmatched_filters": [],
             }
 
-            image_text_search_result: dict[str, Any] = {"candidates": [], "dispatched": False}
             if (live_source and live_source.get("integration_key") == "gis"
                     and route.get("tool") == "search_products" and image_bytes is None and not search_filters):
                 direct_products = live_result.get("products", []) if live_result.get("products_valid") else []
                 direct_product_query_satisfied = _has_direct_product_match(search_message, direct_products)
                 if not direct_product_query_satisfied:
-                    # Direct GIS matches handle ordinary exact product searches.
-                    # Only an empty/weak lexical result reaches multimodal Qdrant.
+                    # Exact tags were checked first. Only an exact-tag miss with
+                    # an empty/weak GIS result reaches paid text embedding.
                     try:
                         image_text_search_result = _search_indexed_products_by_text(
                             tenant_id, search_message, request.image_text_search_credit_reserved,
+                            selected_models=exact_tag_models,
                         )
                     except Exception as error:
                         logger.warning(json.dumps({"event": "product_image_text_search_failed", "tenant_id": tenant_id,
@@ -4987,6 +5201,14 @@ def chat(request: ChatRequest) -> dict[str, Any]:
                         "search": None, "intent": "live", "sources": [], "suggestions": [],
                         "prompt_suggestions": [], "ai": False, "decision_used": False,
                         "learning_candidate_recorded": False}
+            if exchange.get("error_code"):
+                answer = _pos_menu_error_message(exchange, "Exchange", lang)
+                return {"answer": answer, "products": [], "exchange_transactions": None,
+                        "search": None, "intent": "live",
+                        "sources": ([{"label": clean_text(str(live_source.get("name", "GIS")), 120), "kind": "mcp"}]
+                                    if live_source else []),
+                        "suggestions": [], "prompt_suggestions": [], "ai": False,
+                        "decision_used": False, "learning_candidate_recorded": False}
             rows = exchange.get("transactions")
             pagination = exchange.get("pagination")
             if not isinstance(rows, list) or not isinstance(pagination, dict):
@@ -5020,12 +5242,15 @@ def chat(request: ChatRequest) -> dict[str, Any]:
                         "suggestions": [], "prompt_suggestions": [], "ai": False,
                         "decision_used": False, "learning_candidate_recorded": False}
             page_lines = pagination.get("page_lines")
+            shown_count = page_lines if isinstance(page_lines, int) else len(rows)
+            shown_label_en = "line item(s)" if isinstance(page_lines, int) else "record(s)"
+            shown_label_th = "บรรทัด" if isinstance(page_lines, int) else "รายการ"
             answer = (
-                f"Found {total} Exchange transaction(s); showing {len(rows)} line item(s)"
+                f"Found {total} Exchange transaction(s); showing {shown_count} {shown_label_en}"
                 + (f" on page {pagination['page']} of {pagination['total_pages']}." if isinstance(pagination.get("page"), int) and isinstance(pagination.get("total_pages"), int) else ".")
                 if rows else "No Exchange transactions were found for the requested period."
             ) if lang == "en" else (
-                f"พบรายการ Exchange {total} รายการ แสดง {len(rows)} บรรทัด"
+                f"พบรายการ Exchange {total} รายการ แสดง {shown_count} {shown_label_th}"
                 + (f" หน้า {pagination['page']} จาก {pagination['total_pages']}" if isinstance(pagination.get("page"), int) and isinstance(pagination.get("total_pages"), int) else "")
                 + " ค่ะ" if rows else "ไม่พบรายการ Exchange ในช่วงเวลาที่ระบุค่ะ"
             )
@@ -5034,6 +5259,79 @@ def chat(request: ChatRequest) -> dict[str, Any]:
             return {"answer": answer, "products": [], "exchange_transactions": exchange,
                     "search": {"resultCount": total, "filters": exchange.get("filters")},
                     "intent": "live", "sources": ([{"label": clean_text(str(live_source.get("name", "GIS")), 120), "kind": "mcp"}] if live_source else []),
+                    "suggestions": [], "prompt_suggestions": [], "ai": False,
+                    "decision_used": False, "learning_candidate_recorded": False}
+        pos_menu_tools = {
+            "search_pos_transactions", "get_pos_transaction", "search_custom_orders", "get_custom_order",
+            "get_exchange", "search_refunds", "get_refund", "search_reservations", "get_reservation",
+            "search_receipts", "get_inventory_receipt", "search_repair_orders", "get_repair_order",
+            "search_wishlists", "get_customer_wishlist", "search_customer_transactions",
+            "search_quotations", "get_quotation", "search_gift_cards", "get_gift_card",
+            "search_appointments", "get_appointment", "search_location_zones", "get_inventory_stock",
+        }
+        if route.get("tool") in pos_menu_tools:
+            records = live_result.get("pos_menu_records") if live_result.get("success") else None
+            if not isinstance(records, dict):
+                module_name = clean_text(str(route.get("menu_module") or "GIS menu"), 60)
+                answer = {
+                    "th": f"GIS ยังดึงข้อมูล {module_name} ไม่สำเร็จ กรุณาตรวจสิทธิ์ View ของเมนูและการอนุมัติเครื่องมือ MCP แล้วลองอีกครั้งค่ะ",
+                    "en": f"FaroAI could not retrieve GIS {module_name} records. Check this user's View permission and the tenant's MCP tool approval, then try again.",
+                    "fr": f"FaroAI n’a pas pu récupérer les données {module_name} de GIS. Vérifiez le droit View de l’utilisateur et l’approbation de l’outil MCP, puis réessayez.",
+                }[lang]
+                return {"answer": answer, "products": [], "pos_menu_records": None,
+                        "search": None, "intent": "live",
+                        "sources": ([{"label": clean_text(str(live_source.get("name", "GIS")), 120), "kind": "mcp"}]
+                                    if live_source else []),
+                        "suggestions": [], "prompt_suggestions": [], "ai": False,
+                        "decision_used": False, "learning_candidate_recorded": False}
+            if records.get("error_code"):
+                module_name = clean_text(str(route.get("menu_module") or records.get("title") or "GIS menu"), 60)
+                answer = _pos_menu_error_message(records, module_name, lang)
+                return {"answer": answer, "products": [], "pos_menu_records": None,
+                        "search": None, "intent": "live",
+                        "sources": ([{"label": clean_text(str(live_source.get("name", "GIS")), 120), "kind": "mcp"}]
+                                    if live_source else []),
+                        "suggestions": [], "prompt_suggestions": [], "ai": False,
+                        "decision_used": False, "learning_candidate_recorded": False}
+            rows = records.get("rows")
+            total = records.get("total")
+            offset = records.get("offset", 0)
+            limit = records.get("limit", 20)
+            if (not isinstance(rows, list) or not isinstance(total, int) or isinstance(total, bool) or total < 0
+                    or not isinstance(offset, int) or isinstance(offset, bool) or offset < 0
+                    or not isinstance(limit, int) or isinstance(limit, bool) or limit < 1
+                    or total < len(rows) or (not rows and total > offset)):
+                module_name = clean_text(str(route.get("menu_module") or "GIS menu"), 60)
+                answer = {
+                    "th": f"GIS ส่งผล {module_name} ที่ไม่สมบูรณ์ จึงยังยืนยันจำนวนรายการไม่ได้ กรุณาลองอีกครั้งค่ะ",
+                    "en": f"GIS returned an incomplete or inconsistent {module_name} result, so FaroAI cannot confirm the record count. Please try again.",
+                    "fr": f"GIS a renvoyé un résultat {module_name} incomplet ou incohérent. Réessayez pour confirmer le nombre de résultats.",
+                }[lang]
+                return {"answer": answer, "products": [], "pos_menu_records": None,
+                        "search": None, "intent": "live",
+                        "sources": ([{"label": clean_text(str(live_source.get("name", "GIS")), 120), "kind": "mcp"}]
+                                    if live_source else []),
+                        "suggestions": [], "prompt_suggestions": [], "ai": False,
+                        "decision_used": False, "learning_candidate_recorded": False}
+            title = clean_text(str(records.get("title") or route.get("menu_module") or "GIS records"), 120)
+            if rows:
+                first_record = offset + 1
+                last_record = offset + len(rows)
+                answer = (f"Found {total} {title} record(s); showing {first_record}–{last_record}."
+                          if lang == "en" else
+                          f"พบ {title} {total} รายการ แสดงรายการที่ {first_record}–{last_record} ค่ะ")
+            elif total == 0:
+                answer = (f"No {title} records matched your request." if lang == "en"
+                          else f"ไม่พบข้อมูล {title} ที่ตรงกับคำค้นค่ะ")
+            else:
+                page = (offset // limit) + 1
+                answer = (f"No {title} records are on page {page}; GIS reports {total} matching record(s) in total."
+                          if lang == "en" else
+                          f"หน้านี้ไม่มีข้อมูล {title} โดย GIS รายงานว่ามีทั้งหมด {total} รายการค่ะ")
+            return {"answer": answer, "products": [], "pos_menu_records": records,
+                    "search": {"resultCount": total, "filters": request.state},
+                    "intent": "live", "sources": ([{"label": clean_text(str(live_source.get("name", "GIS")), 120), "kind": "mcp"}]
+                                                         if live_source else []),
                     "suggestions": [], "prompt_suggestions": [], "ai": False,
                     "decision_used": False, "learning_candidate_recorded": False}
         if route.get("tool") == "search_outstanding_purchase_orders":

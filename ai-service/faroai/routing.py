@@ -37,6 +37,7 @@ from .short_prompts import (
     parse_short_product_price,
 )
 from .exchange_prompts import parse_exchange_prompt
+from .pos_menu_prompts import match_pos_menu_prompt
 from .base_skills import SkillRegistryError, get_base_skills
 from .settings import settings
 
@@ -56,6 +57,12 @@ READ_ONLY_MCP_TOOLS = frozenset({
     "get_product_master_data", "search_locations", "get_location", "search_po_products",
     "preview_purchase_order", "preview_inventory_receipt", "get_mcp_bulk_job_status",
     "search_exchange_transactions",
+    "search_pos_transactions", "get_pos_transaction", "search_custom_orders", "get_custom_order",
+    "get_exchange", "search_refunds", "get_refund", "search_reservations", "get_reservation",
+    "search_receipts", "get_inventory_receipt", "search_repair_orders", "get_repair_order",
+    "search_wishlists", "get_customer_wishlist", "search_customer_transactions",
+    "search_quotations", "get_quotation", "search_gift_cards", "get_gift_card",
+    "search_appointments", "get_appointment", "search_location_zones",
 })
 
 # Read-only GIS calls can be retried safely when the MCP transport fails before
@@ -63,6 +70,128 @@ READ_ONLY_MCP_TOOLS = frozenset({
 # recover without replaying any write operation.
 READ_ONLY_MCP_ATTEMPTS = 4
 READ_ONLY_MCP_RETRY_DELAYS = (0.35, 0.8, 1.5)
+_POS_MENU_TOOL_MODULES = {
+    "search_pos_transactions": "pos", "get_pos_transaction": "pos",
+    "search_custom_orders": "custom", "get_custom_order": "custom",
+    "search_exchange_transactions": "exchange", "get_exchange": "exchange",
+    "search_refunds": "refund", "get_refund": "refund",
+    "search_reservations": "reserve", "get_reservation": "reserve",
+    "search_receipts": "receive", "get_inventory_receipt": "receive",
+    "search_repair_orders": "repair", "get_repair_order": "repair",
+    "search_wishlists": "wishlist", "get_customer_wishlist": "wishlist",
+    "search_customer_transactions": "customer",
+    "search_quotations": "quotation", "get_quotation": "quotation",
+    "search_gift_cards": "gift_card", "get_gift_card": "gift_card",
+    "search_appointments": "appointment", "get_appointment": "appointment",
+    "search_location_zones": "zone", "get_inventory_stock": "quickview",
+}
+_POS_MENU_TITLES = {
+    "pos": "POS receipts", "custom": "Custom orders", "exchange": "Exchange transactions",
+    "refund": "Refunds", "reserve": "Reservations", "receive": "Inventory receipts",
+    "repair": "Repair orders", "wishlist": "Wishlists", "customer": "Customer history",
+    "quotation": "Quotations", "gift_card": "Gift cards", "appointment": "Appointments",
+    "zone": "Location zones", "quickview": "Inventory stock",
+}
+_POS_MENU_FIELDS = frozenset({
+    "id", "reference", "number", "transaction_number", "order_number", "order_no", "date",
+    "transaction_date", "due_date", "delivery_date", "expiry_date", "status", "type", "sku",
+    "product_name", "item_name", "quantity", "unit_price", "amount", "total", "balance",
+    "location", "location_name", "staff_name", "cashier", "customer_name", "payment_method",
+    "discount", "tax", "currency", "created_at", "updated_at", "line_count", "item_count",
+    "deposit", "remaining_amount", "available_quantity", "on_hand", "serial_number",
+    "location_id", "stock_id", "item_summary", "cashier_name", "register_name", "terminal_name",
+    "channel", "tender_type", "tender_amount", "subtotal", "tax_total", "discount_total", "total_amount",
+    "production_stage", "workshop", "linked_reference", "refund_reason_code", "pickup_date", "hold_until",
+    "expected_quantity", "quantity_difference", "supplier_reference", "delivery_note",
+    "lot_number", "batch_number", "inspection_status", "warranty_status", "parts_summary", "labor_amount",
+    "purchase_count", "last_purchase_date", "lifetime_spend", "open_balance", "loyalty_balance",
+    "credit_note_amount", "average_order_value", "salesperson_name", "revision_count", "acceptance_status",
+    "redemption_count", "masked_card_number", "appointment_date", "start_time", "end_time",
+    "duration_minutes", "arrival_status", "zone_name", "zone_capacity", "occupied_quantity", "occupancy_percent",
+    "service", "count", "result_count", "purchase_status", "payment_status", "transaction_type",
+    "card_balance", "deposit_amount", "remaining_quantity", "quantity_on_hand", "reserved_quantity",
+    "supplier_name", "zone_type",
+})
+_POS_MENU_ERROR_CODES = frozenset({
+    "unsupported_filter",
+    "gis_read_unavailable",
+    "gis_module_view_required",
+    "gis_module_authorization_unavailable",
+    "location_filter_not_authorized",
+    "ambiguous_location",
+})
+
+
+def _pos_menu_error(tool: str, value: Any) -> dict[str, Any] | None:
+    module = _POS_MENU_TOOL_MODULES.get(tool)
+    if not module or not isinstance(value, dict):
+        return None
+    error_code = value.get("error_code")
+    if error_code not in _POS_MENU_ERROR_CODES:
+        return None
+    raw_unsupported = value.get("unsupported_filters")
+    unsupported = [
+        _clean_text(str(item), 80)
+        for item in raw_unsupported[:12]
+        if isinstance(item, str)
+    ] if isinstance(raw_unsupported, list) else []
+    return {
+        "module": module,
+        "title": _clean_text(str(value.get("title") or _POS_MENU_TITLES[module]), 120),
+        "error_code": error_code,
+        "unsupported_filters": unsupported,
+    }
+
+
+def _pos_menu_result(tool: str, value: Any) -> dict[str, Any] | None:
+    module = _POS_MENU_TOOL_MODULES.get(tool)
+    if not module or not isinstance(value, dict):
+        return None
+    error = _pos_menu_error(tool, value)
+    if error:
+        return error
+    raw_rows = next((value.get(key) for key in (
+        "rows", "records", "transactions", "purchase_orders", "appointments", "products",
+        "stock", "items", "results", "data",
+    )
+                     if isinstance(value.get(key), list)), None)
+    if not isinstance(raw_rows, list):
+        return None
+    pagination = value.get("pagination") if isinstance(value.get("pagination"), dict) else {}
+    total = next((value.get(key) for key in ("total", "total_records", "total_transactions", "count")
+                  if isinstance(value.get(key), int) and not isinstance(value.get(key), bool)), None)
+    if total is None:
+        total = next((pagination.get(key) for key in ("total", "total_records", "total_transactions")
+                      if isinstance(pagination.get(key), int) and not isinstance(pagination.get(key), bool)), len(raw_rows))
+    offset = value.get("offset", pagination.get("offset", 0))
+    limit = value.get("limit", pagination.get("limit", 20))
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        offset = 0
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        limit = 20
+    rows: list[dict[str, Any]] = []
+    for row in raw_rows[:100]:
+        if not isinstance(row, dict):
+            continue
+        safe: dict[str, Any] = {}
+        for key, item in row.items():
+            if not isinstance(key, str) or key not in _POS_MENU_FIELDS:
+                continue
+            if item is None or isinstance(item, (bool, int, float)):
+                safe[key] = item
+            elif isinstance(item, str):
+                safe[key] = _clean_text(item, 200)
+        if not safe:
+            return None
+        rows.append(safe)
+    return {
+        "module": module,
+        "title": _clean_text(str(value.get("title") or _POS_MENU_TITLES[module]), 120),
+        "total": min(max(total, 0), 2**53 - 1),
+        "offset": offset,
+        "limit": min(limit, 100),
+        "rows": rows,
+    }
 
 
 def _wait_before_read_retry(attempt: int) -> None:
@@ -93,6 +222,51 @@ def _mcp_error_payload(result: Any) -> dict[str, Any] | None:
         if isinstance(value, dict):
             return value
     return None
+
+
+def _safe_mcp_result_shape(result: Any) -> dict[str, Any]:
+    """Return bounded structural metadata only; never include GIS row values."""
+    structured = getattr(result, "structuredContent", None)
+    text_payload: Any = None
+    for item in getattr(result, "content", []):
+        if getattr(item, "type", None) != "text":
+            continue
+        raw = getattr(item, "text", None)
+        if not isinstance(raw, str) or len(raw) > 100_000:
+            continue
+        try:
+            text_payload = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            continue
+        break
+
+    def describe(value: Any) -> dict[str, Any]:
+        if not isinstance(value, dict):
+            return {"type": type(value).__name__}
+        shape: dict[str, Any] = {"keys": sorted(str(key)[:80] for key in value.keys())[:40]}
+        if isinstance(value.get("error_code"), str):
+            shape["error_code"] = value["error_code"][:80]
+        failure_code = value.get("failure_code")
+        if isinstance(failure_code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", failure_code):
+            shape["failure_code"] = failure_code
+        arrays = {}
+        for key, item in value.items():
+            if isinstance(item, list):
+                first = next((row for row in item if isinstance(row, dict)), None)
+                arrays[str(key)[:80]] = {
+                    "length": len(item),
+                    "first_row_keys": sorted(str(field)[:80] for field in first.keys())[:40] if first else [],
+                }
+            elif isinstance(item, dict) and key in {"data", "result", "payload", "records"}:
+                nested = {str(nested_key)[:80]: len(nested_value)
+                          for nested_key, nested_value in item.items() if isinstance(nested_value, list)}
+                if nested:
+                    arrays[f"{str(key)[:60]}_arrays"] = nested
+        if arrays:
+            shape["arrays"] = arrays
+        return shape
+
+    return {"structured": describe(structured), "text_json": describe(text_payload)}
 
 
 def _is_transient_mcp_result_error(result: Any) -> bool:
@@ -674,6 +848,102 @@ def choose_route(
     catalog_probe: bool = False,
     forced_sales_report_type: str | None = None,
 ) -> dict[str, Any]:
+    menu_match = match_pos_menu_prompt(message)
+    if menu_match and menu_match.get("module") == "Catalog":
+        eligible = [
+            source for source in sources
+            if source.get("integration_key", "gis") == "gis"
+            and "search_products" in (source.get("allowed_tools") or [])
+        ]
+        if len(eligible) != 1:
+            return {
+                "intent": "pos_menu_tool_unavailable",
+                "module": "Catalog",
+                "required_tool": "search_products",
+                "source_id": None,
+                "tool": None,
+                "candidate_id": None,
+                "decision_used": False,
+            }
+        source = eligible[0]
+        return {
+            "intent": "live",
+            "source_id": str(source.get("id") or source.get("source_id")),
+            "tool": "search_products",
+            "search_query": message,
+            "search_filters": {},
+            "candidate_id": None,
+            "decision_used": False,
+            "menu_module": "Catalog",
+        }
+    if menu_match:
+        module = str(menu_match["module"])
+        tool = str(menu_match["tool"])
+        eligible = [
+            source for source in sources
+            if source.get("integration_key", "gis") == "gis"
+            and tool in (source.get("allowed_tools") or [])
+        ]
+        if len(eligible) != 1:
+            return {
+                "intent": "pos_menu_tool_unavailable",
+                "module": module,
+                "required_tool": tool,
+                "source_id": None,
+                "tool": None,
+                "candidate_id": None,
+                "decision_used": False,
+            }
+        source = eligible[0]
+        arguments = dict(menu_match.get("arguments") or {})
+        if module == "Exchange":
+            # Preserve the Exchange-specific date/number parsing while also
+            # passing the shared verified filter object used by the other POS
+            # menu tools. The GIS adapter rejects unsupported dimensions.
+            exchange_request = parse_exchange_prompt(message)
+            requested_limit = min(max(int(arguments.get("limit", 20)), 1), 100)
+            requested_offset = max(int(arguments.get("offset", 0)), 0)
+            shared_filters = dict(arguments.get("filters") or {})
+            residual_query = str(arguments.get("query") or "")[:500]
+            if exchange_request and exchange_request.get("supported"):
+                legacy_filters = dict(exchange_request.get("filters") or {})
+                merged_filters = dict(shared_filters)
+                for key in ("start_date", "end_date"):
+                    if key in legacy_filters:
+                        merged_filters[key] = legacy_filters[key]
+                if legacy_filters.get("search") and not merged_filters.get("number"):
+                    merged_filters["number"] = legacy_filters["search"]
+                arguments = {
+                    "query": residual_query,
+                    "limit": requested_limit,
+                    "offset": requested_offset,
+                    "filters": merged_filters,
+                }
+            else:
+                arguments = {
+                    "query": message[:500],
+                    "limit": requested_limit,
+                    "offset": requested_offset,
+                    "filters": shared_filters,
+                }
+        elif tool == "get_inventory_stock":
+            arguments = {"query": str(arguments.get("query") or message)[:150], "limit": 20, "offset": 0}
+        elif tool == "search_products":
+            # Catalog prompts continue through the existing product search path.
+            arguments = {}
+        return {
+            "intent": "live",
+            "source_id": str(source.get("id") or source.get("source_id")),
+            "tool": tool,
+            "tool_arguments": arguments or None,
+            "search_query": message,
+            "search_filters": {},
+            "menu_module": module,
+            "exchange_kind": exchange_request.get("kind", "list") if module == "Exchange" and exchange_request else "list",
+            "candidate_id": None,
+            "decision_used": False,
+        }
+
     exchange_request = parse_exchange_prompt(message)
     if exchange_request is not None:
         if not exchange_request.get("supported"):
@@ -961,6 +1231,24 @@ def choose_route(
                 "report_type": report_type, "report_types": list(SALES_OVERVIEW_REPORT_TYPES),
                 "candidate_id": None, "decision_used": False}
 
+    # An unanchored compact catalog phrase is already classified as a product
+    # probe. Send it directly to the tenant's product lookup instead of paying
+    # for a Jev routing round trip before GIS/tag search.
+    if catalog_probe:
+        eligible = [source for source in sources if "search_products" in (source.get("allowed_tools") or [])]
+        if len(eligible) == 1:
+            source = eligible[0]
+            excluded_shapes = _deterministic_shape_exclusions(message)
+            return {
+                "intent": "live",
+                "source_id": str(source.get("id") or source.get("source_id")),
+                "tool": "search_products",
+                "candidate_id": None,
+                "search_query": _remove_excluded_shape_phrases(message, excluded_shapes),
+                "search_filters": {"stone_shape_exclude": excluded_shapes},
+                "decision_used": False,
+            }
+
     decision = _route_from_jev(tenant_id, message, sources, model_candidates, decision_api_key)
     if decision is not None:
         # Jev still chooses the model and facets, but an explicit jewelry
@@ -1041,6 +1329,13 @@ def call_live_tool(tenant_id: str, source: dict[str, Any], tool: str, message: s
                     )
                 )
                 if getattr(result, "isError", False):
+                    payload = _mcp_error_payload(result)
+                    if (tool in _POS_MENU_TOOL_MODULES and isinstance(payload, dict)
+                            and payload.get("error_code") in _POS_MENU_ERROR_CODES):
+                        # GIS uses MCP isError for expected, user-actionable
+                        # filter/scope results. Preserve that code so the chat
+                        # layer cannot mistake it for an empty search.
+                        break
                     if attempt + 1 < attempts and _is_transient_mcp_result_error(result):
                         logger.warning(json.dumps({
                             "event": "mcp_read_retry",
@@ -1078,6 +1373,7 @@ def call_live_tool(tenant_id: str, source: dict[str, Any], tool: str, message: s
         exchange_data = None
         outstanding_po_data = None
         purchase_order_data = None
+        pos_menu_data = None
         if tool == "get_sales_report":
             structured = getattr(result, "structuredContent", None)
             if not isinstance(structured, dict) and texts:
@@ -1094,26 +1390,69 @@ def call_live_tool(tenant_id: str, source: dict[str, Any], tool: str, message: s
                     structured = json.loads("\n".join(texts))
                 except (TypeError, json.JSONDecodeError):
                     structured = None
-            raw_transactions = structured.get("transactions") if isinstance(structured, dict) else None
-            pagination = structured.get("pagination") if isinstance(structured, dict) else None
-            if (isinstance(raw_transactions, list) and isinstance(pagination, dict)
+            exchange_error = _pos_menu_error(tool, structured)
+            raw_transactions = None
+            pagination = None
+            total_transactions = None
+            page_limit = 25
+            page_offset = 0
+            page_number = None
+            total_pages = None
+            if exchange_error:
+                exchange_data = exchange_error
+            else:
+                raw_transactions = next((structured.get(key) for key in ("transactions", "rows")
+                                         if isinstance(structured, dict) and isinstance(structured.get(key), list)), None)
+                pagination = structured.get("pagination") if isinstance(structured, dict) else None
+                total_transactions = (
+                    pagination.get("total_transactions") if isinstance(pagination, dict)
                     and isinstance(pagination.get("total_transactions"), int)
                     and not isinstance(pagination.get("total_transactions"), bool)
-                    and pagination["total_transactions"] >= 0
-                    and isinstance(pagination.get("page"), int)
-                    and isinstance(pagination.get("total_pages"), int)):
+                    else structured.get("total") if isinstance(structured, dict)
+                    and isinstance(structured.get("total"), int)
+                    and not isinstance(structured.get("total"), bool)
+                    else None
+                )
+                page_limit = (
+                    pagination.get("limit") if isinstance(pagination, dict) and isinstance(pagination.get("limit"), int)
+                    else structured.get("limit") if isinstance(structured, dict) and isinstance(structured.get("limit"), int)
+                    else 25
+                )
+                page_offset = (
+                    pagination.get("offset") if isinstance(pagination, dict) and isinstance(pagination.get("offset"), int)
+                    else structured.get("offset") if isinstance(structured, dict) and isinstance(structured.get("offset"), int)
+                    else 0
+                )
+                page_number = pagination.get("page") if isinstance(pagination, dict) else None
+                total_pages = pagination.get("total_pages") if isinstance(pagination, dict) else None
+                if not isinstance(page_number, int) or isinstance(page_number, bool):
+                    page_number = (page_offset // max(page_limit, 1)) + 1
+                if not isinstance(total_pages, int) or isinstance(total_pages, bool):
+                    total_pages = (total_transactions + max(page_limit, 1) - 1) // max(page_limit, 1) if total_transactions is not None else None
+            if (isinstance(raw_transactions, list) and isinstance(total_transactions, int)
+                    and not isinstance(total_transactions, bool) and total_transactions >= 0
+                    and isinstance(page_number, int) and isinstance(total_pages, int)):
                 rows: list[dict[str, Any]] = []
-                allowed_fields = {
-                    "transaction_number", "date", "sku", "stock_id", "metal", "stones", "size",
-                    "quantity", "unit_price", "line_amount", "location", "customer", "cashier",
+                field_aliases = {
+                    "transaction_number": ("transaction_number", "number", "order_number"),
+                    "date": ("date", "transaction_date"), "sku": ("sku",),
+                    "stock_id": ("stock_id",), "metal": ("metal",), "stones": ("stones",),
+                    "size": ("size",), "quantity": ("quantity",), "unit_price": ("unit_price",),
+                    "line_amount": ("line_amount", "amount", "total_amount"),
+                    "item_summary": ("item_summary",), "product_name": ("product_name", "item_name"),
+                    "status": ("status",),
+                    "location": ("location", "location_name"),
+                    "customer": ("customer", "customer_name"), "cashier": ("cashier", "cashier_name"),
                 }
                 for row in raw_transactions[:100]:
                     if not isinstance(row, dict):
                         continue
                     safe_row: dict[str, Any] = {}
-                    for key in allowed_fields:
-                        value = row.get(key)
-                        if value is None or isinstance(value, (bool, int, float)):
+                    for key, aliases in field_aliases.items():
+                        value = next((row.get(alias) for alias in aliases if row.get(alias) is not None), None)
+                        if value is None:
+                            continue
+                        if isinstance(value, (bool, int, float)):
                             safe_row[key] = value
                         elif isinstance(value, str):
                             safe_row[key] = value[:200]
@@ -1128,9 +1467,13 @@ def call_live_tool(tenant_id: str, source: dict[str, Any], tool: str, message: s
                     "filters": structured.get("filters") if isinstance(structured.get("filters"), dict) else {},
                     "transactions": rows,
                     "pagination": {
-                        key: pagination.get(key)
-                        for key in ("page", "limit", "total_transactions", "page_transactions", "page_lines", "total_pages", "has_next", "has_prev")
-                        if isinstance(pagination.get(key), (int, bool))
+                        "page": page_number,
+                        "limit": page_limit,
+                        "total_transactions": total_transactions,
+                        "page_transactions": len(rows),
+                        "total_pages": total_pages,
+                        "has_next": page_number < total_pages,
+                        "has_prev": page_number > 1,
                     },
                 }
         elif tool == "search_outstanding_purchase_orders":
@@ -1227,10 +1570,27 @@ def call_live_tool(tenant_id: str, source: dict[str, Any], tool: str, message: s
                     "offset": structured.get("offset", 0),
                     "limit": structured.get("limit", 20),
                 }
+        elif tool in _POS_MENU_TOOL_MODULES and tool != "search_exchange_transactions":
+            structured = getattr(result, "structuredContent", None)
+            if not isinstance(structured, dict) and texts:
+                try:
+                    structured = json.loads("\n".join(texts))
+                except (TypeError, json.JSONDecodeError):
+                    structured = None
+            if isinstance(structured, dict):
+                pos_menu_data = _pos_menu_result(tool, structured)
         logger.info(json.dumps({"event": "mcp_tool_result_validated", "tenant_id": tenant_id,
                                 "source_id": str(source.get("id") or source.get("source_id") or ""),
                                 "tool": tool, "products_valid": products_valid,
                                 "product_count": len(products), "has_text": bool(texts),
+                                "actor_context_present": bool(source.get("actor_context")),
+                                "pos_result_shape": _safe_mcp_result_shape(result) if tool in _POS_MENU_TOOL_MODULES else None,
+                                "pos_result_normalized": ({
+                                    "present": isinstance(pos_menu_data, dict),
+                                    "row_count": len(pos_menu_data.get("rows", [])) if isinstance(pos_menu_data, dict) and isinstance(pos_menu_data.get("rows"), list) else None,
+                                    "total": pos_menu_data.get("total") if isinstance(pos_menu_data, dict) else None,
+                                    "error_code": pos_menu_data.get("error_code") if isinstance(pos_menu_data, dict) else None,
+                                } if tool in _POS_MENU_TOOL_MODULES else None),
                                 "requested_filter_fields": sorted((filters or {}).keys())[:20],
                                 "supported_filter_fields": sorted(supported_filter_fields)[:20],
                                 "unmatched_filter_count": len(filter_metadata["unmatched_filters"])}))
@@ -1240,6 +1600,7 @@ def call_live_tool(tenant_id: str, source: dict[str, Any], tool: str, message: s
                 "exchange_transactions": exchange_data,
                 "outstanding_purchase_orders": outstanding_po_data,
                 "purchase_orders": purchase_order_data,
+                "pos_menu_records": pos_menu_data,
                 "supported_filter_fields": sorted(supported_filter_fields),
                 **filter_metadata}
     except Exception as error:
@@ -1252,6 +1613,7 @@ def call_live_tool(tenant_id: str, source: dict[str, Any], tool: str, message: s
         return {"success": False, "text": "", "products": [], "products_valid": False,
                 "sales_report": None, "outstanding_purchase_orders": None,
                 "purchase_orders": None,
+                "pos_menu_records": None,
                 "supported_filter_fields": [], "applied_filters": {}, "unmatched_filters": [],
                 "error": error_code}
 

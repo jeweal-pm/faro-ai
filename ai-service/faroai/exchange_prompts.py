@@ -83,6 +83,7 @@ def parse_exchange_prompt(message: str, *, today: date | None = None) -> dict[st
         if page < 1 or page > 10000:
             return {"supported": False, "reason": "invalid_page", "filters": filters}
         filters["page"] = page
+    query_text = re.sub(r"\b(?:on\s+)?page\s+\d+\b|หน้า\s*\d+", "", folded).strip()
     period = _period(text, today)
     if period:
         filters["start_date"], filters["end_date"] = period
@@ -93,7 +94,7 @@ def parse_exchange_prompt(message: str, *, today: date | None = None) -> dict[st
         r"\bexchange\s+(?:number\s+|no\.?\s*)?([a-z0-9][a-z0-9/-]{1,39})\b",
     )
     search = None
-    list_alias = folded in _EXCHANGE_LIST_ALIASES or bool(_EXCHANGE_LIST_REQUEST.fullmatch(folded))
+    list_alias = query_text in _EXCHANGE_LIST_ALIASES or bool(_EXCHANGE_LIST_REQUEST.fullmatch(query_text))
     reserved = {
         "transactions", "transaction", "today", "yesterday", "this", "current", "last", "previous", "number", "no",
         "by", "date", "status", "items", "summary", "reasons", "totals", "count", "products",
@@ -101,24 +102,24 @@ def parse_exchange_prompt(message: str, *, today: date | None = None) -> dict[st
     }
     if not list_alias:
         for pattern in number_patterns:
-            found = re.search(pattern, folded)
+            found = re.search(pattern, query_text)
             if found and found.group(1) not in reserved:
                 search = found.group(1)
                 break
     if search:
         filters["search"] = search
 
-    if any(term in folded for term in ("by customer", "by cashier", "by location", "by receipt", "products ", "items by sku", "customer history")):
+    if any(term in query_text for term in ("by customer", "by cashier", "by location", "by receipt", "products ", "items by sku", "customer history")):
         return {"supported": False, "reason": "field_filter", "filters": filters}
-    if re.search(r"\b(?:pending|completed|status|reason|reasons|policy reason|payment adjustment|tax details|processing time|register summary|linked sale|original item|replacement item|price difference|product quantity|totals?|ledger)\b", folded):
+    if re.search(r"\b(?:pending|completed|status|reason|reasons|policy reason|payment adjustment|tax details|processing time|register summary|linked sale|original item|replacement item|price difference|product quantity|totals?|ledger)\b", query_text):
         return {"supported": False, "reason": "derived_or_unavailable_field", "filters": filters}
 
     # Do not guess an arbitrary transaction number from a bare keyword.
-    if re.search(r"\bcount\b", folded):
+    if re.search(r"\bcount\b", query_text):
         if period:
             return {"supported": True, "kind": "count", "filters": filters}
         return {"supported": False, "reason": "count_requires_period", "filters": filters}
-    if search or period or list_alias or folded in {
+    if search or period or list_alias or query_text in {
         "exchange transactions today", "exchange transactions this month", "exchange transactions yesterday",
     }:
         return {"supported": True, "kind": "list", "filters": filters}

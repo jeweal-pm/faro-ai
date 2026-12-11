@@ -117,10 +117,14 @@ class ExchangePromptTests(unittest.TestCase):
     def test_route_uses_approved_exchange_read_tool_without_jev(self):
         source = {"id": "gis-1", "integration_key": "gis", "allowed_tools": ["search_exchange_transactions"]}
         with patch("faroai.routing._route_from_jev", side_effect=AssertionError("Exchange reads must be deterministic")):
-            route = choose_route("tenant", "exchange transactions this month", [source], [], "")
+            route = choose_route(
+                "tenant", "exchange transactions 2026-11-01 to 2026-11-30", [source], [], "",
+            )
         self.assertEqual(route["intent"], "live")
         self.assertEqual(route["tool"], "search_exchange_transactions")
-        self.assertEqual(route["tool_arguments"]["start_date"], "2026-11-01")
+        self.assertEqual(route["tool_arguments"]["filters"], {
+            "start_date": "2026-11-01", "end_date": "2026-11-30", "date_field": "transaction_date",
+        })
 
     def test_exchange_items_route_to_unfiltered_read_tool(self):
         source = {"id": "gis-1", "integration_key": "gis", "allowed_tools": ["search_exchange_transactions"]}
@@ -128,12 +132,15 @@ class ExchangePromptTests(unittest.TestCase):
             route = choose_route("tenant", "exchange items", [source], [], "")
         self.assertEqual(route["intent"], "live")
         self.assertEqual(route["tool"], "search_exchange_transactions")
-        self.assertEqual(route["tool_arguments"], {"page": 1, "limit": 100})
+        self.assertEqual(route["tool_arguments"], {
+            "query": "items", "limit": 20, "offset": 0, "filters": {},
+        })
 
     def test_route_returns_clear_unavailable_state_when_tool_not_approved(self):
         with patch("faroai.routing._route_from_jev", side_effect=AssertionError("Must not fall into Jev suggestions")):
             route = choose_route("tenant", "exchange transactions this month", [{"id": "gis-1", "allowed_tools": ["search_products"]}], [], "")
-        self.assertEqual(route["intent"], "exchange_unavailable")
+        self.assertEqual(route["intent"], "pos_menu_tool_unavailable")
+        self.assertEqual(route["required_tool"], "search_exchange_transactions")
 
 
 if __name__ == "__main__":

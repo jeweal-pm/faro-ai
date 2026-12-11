@@ -910,7 +910,7 @@ export default function DiscoveryPage({ trainingOptions = { local: false, shared
 
       {pending && <p className="shopping-loading" role="status"><LoaderCircle size={16} className="spin" /> Finding the right pieces for you…</p>}
       {answer && <section className="catalog-results" aria-live="polite" aria-label="Search results">
-        {answer.products.length === 0 && answer.answer && !answer.salesReport && !answer.purchaseOrders && !answer.outstandingPurchaseOrders && !answer.exchangeTransactions && <p className="catalog-answer">{answer.answer}</p>}
+        {answer.products.length === 0 && answer.answer && !answer.salesReport && !answer.purchaseOrders && !answer.outstandingPurchaseOrders && !answer.exchangeTransactions && !answer.posMenuRecords && <p className="catalog-answer">{answer.answer}</p>}
         {answer.promptSuggestions.length > 0 && <section className="prompt-suggestions" aria-label="Suggested prompts">
           <p>Did you mean?</p>
           <div>{answer.promptSuggestions.map((suggestion) => <button key={suggestion} type="button" disabled={pending}
@@ -975,18 +975,57 @@ export default function DiscoveryPage({ trainingOptions = { local: false, shared
         {answer.exchangeTransactions && <section className="sales-report-result" aria-label="GIS Exchange transactions">
           <div className="sales-report-heading"><div><span>GIS EXCHANGE · READ ONLY</span><h2>Exchange transactions</h2></div>
             <span>{reportCell(answer.exchangeTransactions.pagination.total_transactions ?? answer.exchangeTransactions.rows.length)} transactions</span></div>
-          {answer.exchangeTransactions.rows.length > 0 ? <div className="sales-report-table-wrap"><table className="sales-report-table">
-            <thead><tr><th>Exchange #</th><th>Date</th><th>SKU</th><th>Stock ID</th><th>Metal</th><th>Stones</th><th>Size</th><th>Qty</th><th>Unit price</th><th>Line amount</th><th>Location</th><th>Customer</th><th>Cashier</th></tr></thead>
-            <tbody>{answer.exchangeTransactions.rows.map((row, index) => <tr key={`${String(row.transaction_number ?? 'exchange')}-${index}`}>
-              <td>{reportCell(row.transaction_number)}</td><td>{outstandingDate(String(row.date ?? ''))}</td>
-              <td>{reportCell(row.sku)}</td><td>{reportCell(row.stock_id)}</td><td>{reportCell(row.metal)}</td>
-              <td>{reportCell(row.stones)}</td><td>{reportCell(row.size)}</td><td>{reportCell(row.quantity)}</td>
-              <td>{reportCell(row.unit_price)}</td><td>{reportCell(row.line_amount)}</td><td>{reportCell(row.location)}</td>
-              <td>{reportCell(row.customer)}</td><td>{reportCell(row.cashier)}</td>
-            </tr>)}</tbody>
-          </table></div> : <p className="sales-report-empty">No Exchange transactions were found for the requested period.</p>}
+          {answer.exchangeTransactions.rows.length > 0 ? (() => {
+            const columns = [...new Set(answer.exchangeTransactions!.rows.flatMap((row) => Object.keys(row)))];
+            return <div className="sales-report-table-wrap"><table className="sales-report-table">
+              <thead><tr>{columns.map((key) => <th key={key}>{reportLabel(key)}</th>)}</tr></thead>
+              <tbody>{answer.exchangeTransactions!.rows.map((row, index) => <tr key={`${String(row.transaction_number ?? 'exchange')}-${index}`}>
+                {columns.map((key) => <td key={key}>{key === 'date' ? outstandingDate(String(row[key] ?? '')) : reportCell(row[key])}</td>)}
+              </tr>)}</tbody>
+            </table></div>;
+          })() : <p className="sales-report-empty">No Exchange transactions were found for the requested period.</p>}
           {typeof answer.exchangeTransactions.pagination.total_pages === 'number' && answer.exchangeTransactions.pagination.total_pages > 1 &&
-            <p className="sales-report-pagination">Page {reportCell(answer.exchangeTransactions.pagination.page)} of {reportCell(answer.exchangeTransactions.pagination.total_pages)} · {reportCell(answer.exchangeTransactions.pagination.page_lines ?? answer.exchangeTransactions.rows.length)} line items shown</p>}
+            <p className="sales-report-pagination">Page {reportCell(answer.exchangeTransactions.pagination.page)} of {reportCell(answer.exchangeTransactions.pagination.total_pages)} · {reportCell(answer.exchangeTransactions.pagination.page_lines ?? answer.exchangeTransactions.rows.length)} {typeof answer.exchangeTransactions.pagination.page_lines === 'number' ? 'line items' : 'records'} shown</p>}
+          {typeof answer.exchangeTransactions.pagination.total_pages === 'number' && answer.exchangeTransactions.pagination.total_pages > 1 && (() => {
+            const page = typeof answer.exchangeTransactions!.pagination.page === 'number' ? answer.exchangeTransactions!.pagination.page : 1;
+            const pages = answer.exchangeTransactions!.pagination.total_pages as number;
+            const basePrompt = query.replace(/\bpage\s*\d{1,4}\b/i, '').trim();
+            return <div className="sales-report-pagination-controls" aria-label="Exchange transaction pagination">
+              <button type="button" disabled={pending || page <= 1} onClick={() => search(`${basePrompt} page ${page - 1}`)}>Previous</button>
+              <span>Page {page} of {pages}</span>
+              <button type="button" disabled={pending || page >= pages} onClick={() => search(`${basePrompt} page ${page + 1}`)}>Next</button>
+            </div>;
+          })()}
+          <p className="sales-report-source">Read-only records retrieved from this tenant’s GIS through its approved MCP connection.</p>
+        </section>}
+        {answer.posMenuRecords && <section className="sales-report-result" aria-label={`GIS ${answer.posMenuRecords.title}`}>
+          <div className="sales-report-heading"><div><span>GIS POS · READ ONLY</span><h2>{answer.posMenuRecords.title}</h2></div>
+            <span>{reportCell(answer.posMenuRecords.total)} records</span></div>
+          {answer.posMenuRecords.rows.length > 0 ? (() => {
+            const columns = [...new Set(answer.posMenuRecords!.rows.flatMap((row) => Object.keys(row)))];
+            return <div className="sales-report-table-wrap"><table className="sales-report-table">
+              <thead><tr>{columns.map((key) => <th key={key}>{reportLabel(key)}</th>)}</tr></thead>
+              <tbody>{answer.posMenuRecords!.rows.map((row, index) => <tr key={`${String(row.id ?? row.reference ?? row.number ?? index)}-${index}`}>
+                {columns.map((key) => <td key={key}>{reportCell(row[key])}</td>)}
+              </tr>)}</tbody>
+            </table></div>;
+          })() : <p className="sales-report-empty">No matching GIS records were found.</p>}
+          {answer.posMenuRecords.total > answer.posMenuRecords.rows.length && <p className="sales-report-pagination">
+            {answer.posMenuRecords.rows.length > 0
+              ? `Showing ${answer.posMenuRecords.offset + 1}–${answer.posMenuRecords.offset + answer.posMenuRecords.rows.length} of ${answer.posMenuRecords.total} records.`
+              : `${answer.posMenuRecords.total} matching records.`}
+            {' '}Page {Math.floor(answer.posMenuRecords.offset / answer.posMenuRecords.limit) + 1} of {Math.max(1, Math.ceil(answer.posMenuRecords.total / answer.posMenuRecords.limit))}.
+          </p>}
+          {answer.posMenuRecords.total > answer.posMenuRecords.limit && (() => {
+            const page = Math.floor(answer.posMenuRecords.offset / answer.posMenuRecords.limit) + 1;
+            const pages = Math.ceil(answer.posMenuRecords.total / answer.posMenuRecords.limit);
+            const basePrompt = query.replace(/\b(?:page|pg)\s*\d{1,4}\b|หน้า\s*\d{1,4}/i, '').trim();
+            return <div className="sales-report-pagination-controls" aria-label="GIS records pagination">
+              <button type="button" disabled={pending || page <= 1} onClick={() => search(`${basePrompt} page ${page - 1}`)}>Previous</button>
+              <span>Page {page} of {pages}</span>
+              <button type="button" disabled={pending || page >= pages} onClick={() => search(`${basePrompt} page ${page + 1}`)}>Next</button>
+            </div>;
+          })()}
           <p className="sales-report-source">Read-only records retrieved from this tenant’s GIS through its approved MCP connection.</p>
         </section>}
         {postAnswerFollowUps(answer, query).length > 0 && <section className="post-answer-follow-ups" aria-label="Related follow-up prompts">

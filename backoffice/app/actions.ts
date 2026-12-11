@@ -26,6 +26,7 @@ export type DiscoveryResult = {
   };
   outstandingPurchaseOrders?: { total: number; rows: Array<{ po_no: string; supplier_name: string; location_name: string; transaction_date: string; delivery_date: string; outstanding_quantity: number | null; outstanding_amount: number | null; line_count: number; status: string }> };
   exchangeTransactions?: { filters: Record<string, unknown>; pagination: Record<string, number | boolean>; rows: Array<Record<string, string | number | null>> };
+  posMenuRecords?: { module: string; title: string; total: number; offset: number; limit: number; rows: Array<Record<string, string | number | boolean | null>> };
   learningCandidateRecorded?: boolean;
 };
 
@@ -312,7 +313,7 @@ function publicExchangeTransactions(value: unknown): DiscoveryResult['exchangeTr
   if (typeof value !== 'object' || value === null) return undefined;
   const record = value as Record<string, unknown>;
   if (record.transaction_type !== 'exchange_order' || !Array.isArray(record.transactions)) return undefined;
-  const allowed = new Set(['transaction_number', 'date', 'sku', 'stock_id', 'metal', 'stones', 'size', 'quantity', 'unit_price', 'line_amount', 'location', 'customer', 'cashier']);
+  const allowed = new Set(['transaction_number', 'date', 'sku', 'stock_id', 'metal', 'stones', 'size', 'quantity', 'unit_price', 'line_amount', 'item_summary', 'product_name', 'status', 'location', 'customer', 'cashier']);
   const rows = record.transactions.slice(0, 100).filter((row): row is Record<string, unknown> =>
     typeof row === 'object' && row !== null && !Array.isArray(row)).map((row) => {
     const safe: Record<string, string | number | null> = {};
@@ -332,6 +333,60 @@ function publicExchangeTransactions(value: unknown): DiscoveryResult['exchangeTr
   return {
     filters: typeof record.filters === 'object' && record.filters !== null ? record.filters as Record<string, unknown> : {},
     pagination,
+    rows,
+  };
+}
+
+const POS_MENU_MODULES = new Set([
+  'pos', 'custom', 'exchange', 'refund', 'reserve', 'receive', 'repair', 'wishlist',
+  'customer', 'quotation', 'catalog', 'gift_card', 'appointment', 'zone', 'quickview',
+]);
+const POS_MENU_FIELDS = new Set([
+  'id', 'reference', 'number', 'transaction_number', 'order_number', 'order_no', 'date',
+  'transaction_date', 'due_date', 'delivery_date', 'expiry_date', 'status', 'type', 'sku',
+  'product_name', 'item_name', 'quantity', 'unit_price', 'amount', 'total', 'balance',
+  'location', 'location_name', 'staff_name', 'cashier', 'customer_name', 'payment_method',
+  'discount', 'tax', 'currency', 'created_at', 'updated_at', 'line_count', 'item_count',
+  'deposit', 'remaining_amount', 'available_quantity', 'on_hand', 'serial_number',
+  'location_id', 'stock_id', 'item_summary', 'cashier_name', 'register_name', 'terminal_name',
+  'channel', 'tender_type', 'tender_amount', 'subtotal', 'tax_total', 'discount_total', 'total_amount',
+  'production_stage', 'workshop', 'linked_reference', 'refund_reason_code', 'pickup_date', 'hold_until',
+  'received_quantity', 'expected_quantity', 'quantity_difference', 'supplier_reference', 'delivery_note',
+  'lot_number', 'batch_number', 'inspection_status', 'warranty_status', 'parts_summary', 'labor_amount',
+  'purchase_count', 'last_purchase_date', 'lifetime_spend', 'open_balance', 'loyalty_balance',
+  'credit_note_amount', 'average_order_value', 'salesperson_name', 'revision_count', 'acceptance_status',
+  'redemption_count', 'masked_card_number', 'appointment_date', 'start_time', 'end_time',
+  'duration_minutes', 'arrival_status', 'zone_name', 'zone_capacity', 'occupied_quantity', 'occupancy_percent',
+  'service', 'count', 'result_count', 'purchase_status', 'payment_status', 'transaction_type',
+  'card_balance', 'deposit_amount', 'remaining_quantity', 'quantity_on_hand', 'reserved_quantity',
+]);
+
+function publicPosMenuRecords(value: unknown): DiscoveryResult['posMenuRecords'] {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (typeof record.module !== 'string' || !POS_MENU_MODULES.has(record.module) || !Array.isArray(record.rows)) return undefined;
+  const total = typeof record.total === 'number' && Number.isInteger(record.total) && record.total >= 0
+    ? record.total : record.rows.length;
+  const offset = typeof record.offset === 'number' && Number.isInteger(record.offset) && record.offset >= 0
+    ? record.offset : 0;
+  const limit = typeof record.limit === 'number' && Number.isInteger(record.limit) && record.limit >= 1
+    ? Math.min(record.limit, 100) : 20;
+  const rows = record.rows.slice(0, 100).filter((row): row is Record<string, unknown> =>
+    typeof row === 'object' && row !== null && !Array.isArray(row)).map((row) => {
+    const safe: Record<string, string | number | boolean | null> = {};
+    for (const [key, item] of Object.entries(row)) {
+      if (!POS_MENU_FIELDS.has(key)) continue;
+      if (item === null || typeof item === 'number' || typeof item === 'boolean') safe[key] = item;
+      else if (typeof item === 'string') safe[key] = item.replace(/[\u0000-\u001F\u007F-\u009F]/g, '').slice(0, 200);
+    }
+    return safe;
+  });
+  return {
+    module: record.module,
+    title: typeof record.title === 'string' ? record.title.replace(/[\u0000-\u001F\u007F-\u009F]/g, '').trim().slice(0, 120) : 'GIS records',
+    total,
+    offset,
+    limit,
     rows,
   };
 }
@@ -376,6 +431,11 @@ export async function askFaro(input: {
     const body: unknown = await response.json().catch(() => null);
     if (!response.ok || !body || typeof body !== 'object') {
       const detail = body && typeof body === 'object' && 'message' in body && typeof body.message === 'string' ? body.message : '';
+      const code = body && typeof body === 'object' && 'detail' in body && typeof body.detail === 'string' ? body.detail : '';
+      if (code === 'gis_module_authorization_unavailable')
+        return { ok: false, message: 'FaroAI needs a current GIS user identity to verify this menu permission. Open the GIS connection from a signed-in GIS session, then try again.' };
+      if (code === 'gis_module_view_required')
+        return { ok: false, message: 'The signed-in GIS user does not have View permission for this menu.' };
       return { ok: false, message: detail || (response.status === 429 ? 'Please wait a moment and try again.' : 'FaroAI could not complete that search. Please try again.') };
     }
     const record = body as Record<string, unknown>;
@@ -389,6 +449,7 @@ export async function askFaro(input: {
         outstandingPurchaseOrders: publicOutstandingPurchaseOrders(record.outstanding_purchase_orders),
         salesReport: publicSalesReport(record.sales_report),
         exchangeTransactions: publicExchangeTransactions(record.exchange_transactions),
+        posMenuRecords: publicPosMenuRecords(record.pos_menu_records),
         sources: Array.isArray(record.sources) ? record.sources as DiscoveryResult['sources'] : [],
         search: typeof record.search === 'object' && record.search !== null ? record.search as DiscoveryResult['search'] : undefined,
         learningCandidateRecorded: record.learning_candidate_recorded === true,

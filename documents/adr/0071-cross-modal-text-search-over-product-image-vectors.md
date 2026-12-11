@@ -22,10 +22,14 @@ retrieval signal, never a factual record.
 ## Decision
 
 1. Route a product request to the tenant-approved GIS `search_products` tool
-   and pass the existing Product View permission check. Run the normal GIS
-   product search first. For an unfiltered request, when a GIS result contains
-   every meaningful requested product term or the exact normalized query,
-   treat that result as sufficient and skip both multimodal text embedding and
+   and pass the existing Product View permission check. For an unfiltered text
+   query, first check whether the entire normalized query exactly matches a
+   stored visual tag for the active tenant embedding and tag models. If it does,
+   hydrate only those tag matches through GIS and skip the broad GIS search,
+   Jev routing for compact catalog probes, query embedding and Qdrant semantic
+   search. If there is no exact tag hit, run the normal GIS product search. A
+   direct GIS result containing every meaningful requested product term or the
+   exact normalized query is sufficient and skips multimodal embedding and
    product-vector reranking.
 2. Only when the direct GIS result is empty or does not contain the requested
    terms, and the request has no explicit filters, may FaroAI embed the bounded
@@ -70,6 +74,10 @@ retrieval signal, never a factual record.
 
 ## Consequences
 
+- Exact full-tag searches such as `faceted` return only the indexed products
+  carrying that tag. They avoid the query embedding provider and Qdrant semantic
+  nearest-neighbor expansion; the normalized tag term has a tenant/model-scoped
+  PostgreSQL index. GIS still supplies every displayed product record.
 - Reindexing can improve both uploaded-image and typed-text product retrieval.
   The image, allowlisted catalog text and bounded image-derived tags share one
   multimodal embedding call after a separate tag-generation call. Tags are
@@ -95,7 +103,10 @@ Local code contains the GIS-first direct-match fast path, separate product
 embedding and visual-tag price caps, bounded GIS metadata and generated-tag
 text, tenant/embedding-model/tag-model-filtered product-image Qdrant retrieval,
 exact-ID GIS hydration, request-credit settlement and a bounded in-memory
-query-vector cache. Migration 030 was applied locally; gateway/Backoffice builds,
-Python compilation and local API, Backoffice and AI-service health checks
-passed. No reindex, paid OpenRouter request or live relevance check was run.
-No production push or deployment is included.
+query-vector cache. Migration 031 adds normalized exact-tag lookup and indexes;
+62 existing local index rows were backfilled. The local demo3 `faceted` lookup
+returned three candidates in about 17–22 ms at the database lookup stage. Six
+focused tests pass and the local AI service is healthy. End-to-end GIS latency,
+paid provider inference and production behavior were not checked. The full
+AI-service suite still has 8 failures and 8 errors in other test areas. No
+production push or deployment is included.

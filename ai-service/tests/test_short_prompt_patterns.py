@@ -18,6 +18,7 @@ from faroai.short_prompts import (
     is_bare_po_module_prompt,
     is_explicit_po_approval_request,
     is_po_outstanding_request,
+    parse_approve_po_target,
     parse_po_outstanding_supplier,
     parse_short_po_supplier_query,
     parse_short_product_price,
@@ -138,10 +139,15 @@ class ShortPromptPatternTests(unittest.TestCase):
         self.assertIsNone(parse_short_po_supplier_query("po outstanding"))
 
     def test_approval_and_ambiguous_outstanding_are_not_shortcut_routed(self):
-        for prompt in ("approve po", "cancel po", "receive po", "po out stand", "po outstanding"):
+        for prompt in ("cancel po", "receive po", "po out stand", "po outstanding"):
             with self.subTest(prompt=prompt):
                 self.assertIsNone(expand_short_po_prompt(prompt))
-        for prompt in ("approve po", "approve PO-42", "approve purchase order", "อนุมัติ PO-42"):
+        self.assertEqual(expand_short_po_prompt("approve po"), "Show approved purchase orders")
+        for prompt in ("approve po", "approve purchase order"):
+            with self.subTest(read_only_approved_list=prompt):
+                self.assertFalse(is_explicit_po_approval_request(prompt))
+                self.assertIsNone(parse_approve_po_target(prompt))
+        for prompt in ("approve PO-42", "approve PO PO-42", "อนุมัติ PO-42"):
             with self.subTest(approval_prompt=prompt):
                 self.assertTrue(is_explicit_po_approval_request(prompt))
         self.assertFalse(is_explicit_po_approval_request("Show PO-42, do not approve it"))
