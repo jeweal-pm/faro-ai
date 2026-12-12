@@ -65,6 +65,19 @@ def is_sales_overview_prompt(message: str) -> bool:
     had_period = parse_period(message, month_after_for_is_period=True) is not None
     text = re.sub(r"\s+", " ", remove_period_phrases(message).casefold()).strip(" \t\r\n?.!,;:")
     text = re.sub(r"\b(?:in|for|during|on|the)\b", " ", text)
+    if had_period:
+        # "by" can serve as a position-flexible period wrapper ("sales by
+        # last month"). Without an explicit period, keep it to avoid treating
+        # the incomplete prompt "sales by" as a report overview.
+        text = re.sub(r"\bby\b", " ", text)
+    # Common request wrappers and overview qualifiers do not change the Sales
+    # module intent. Strip them only after report dimensions have been checked,
+    # so "sales by SKU" still resolves to its specific report.
+    text = re.sub(
+        r"\b(?:please|show|list|find|search|get|display|view|open|look|up|me|all|a|an|current|recent|latest|total|overview|summary|report|reports)\b",
+        " ", text,
+    )
+    text = re.sub(r"^(?:ดู|แสดง|ค้นหา|สรุป|รายงาน)(?=ยอดขาย)", "", text)
     text = re.sub(r"\s+", " ", text).strip()
     if not text:
         return False
@@ -74,7 +87,7 @@ def is_sales_overview_prompt(message: str) -> bool:
     # standalone singular "sale" is ambiguous with one POS transaction.
     if text == "sale" and not had_period:
         return False
-    base = r"(?:sales?|sales?\s+(?:reports?|overview|summary)|(?:overview|summary|report)\s+sales?|ยอดขาย|รายงานยอดขาย|สรุปยอดขาย)"
+    base = r"(?:sales?|ยอดขาย)"
     return re.fullmatch(base, text, re.I) is not None
 
 
@@ -149,12 +162,19 @@ def sales_report_arguments(
         "sales_by_location": "location_countries",
     }.get(report_type)
     generic_for = re.search(rf"\bfor\s+([\w][\w .&/-]{{0,79}}?)(?={stop}|$|[?.!,;])", message, re.I)
+    parsed_period = parse_period(message, today=today, month_after_for_is_period=True)
     for field in filter_fields:
         match = re.search(
             rf"(?:\bfilter(?:ed)?\s+(?:to|by)\s+{names[field]}|{names[field]}\s*(?:is|:|=|เป็น|คือ))\s*([\wก-๙][\wก-๙ .&/-]{{0,79}}?)(?={stop}|$|[?.!,;])",
             message, re.I,
         )
         if not match and single_axis == field and generic_for:
+            if (
+                parsed_period
+                and generic_for.group(1).strip().casefold() == parsed_period.phrase.casefold()
+            ):
+                # "for May" is the report period, not a SKU/item filter.
+                continue
             match = generic_for
         if not match:
             continue

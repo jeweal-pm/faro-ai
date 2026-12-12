@@ -142,7 +142,7 @@ def _month_context(text: str, match: re.Match[str]) -> str:
     suffix = text[match.end():].casefold()
     if re.search(r"\b(?:in|during|on)\s*$", prefix):
         return "date"
-    if re.search(r"\b(?:from|by|customer|supplier|vendor|salesperson|employee|person|with)\s*$", prefix) or re.search(r"(?:^|\s)(?:จาก|โดย|กับ)\s*$", prefix):
+    if re.search(r"\b(?:from|by|customer|supplier|vendor|salesperson|employee|person|with)\s*$", prefix) or re.search(r"(?:จาก|โดย|กับ)\s*$", prefix):
         return "entity"
     module_pattern = r"\b(?:" + "|".join(map(re.escape, sorted(_MODULE_WORDS, key=len, reverse=True))) + r")\b"
     has_module = re.search(module_pattern, f"{prefix} {suffix}") is not None
@@ -191,7 +191,7 @@ def requires_period_clarification(
         return True
     phrase = match.group(0)
     month_only = bool(re.fullmatch(rf"(?:{_MONTH_PATTERN})(?:\s+(?:of\s+)?20\d{{2}})?", phrase, re.I))
-    if re.search(r"\bfrom\s*$", prefix) and (
+    if re.search(r"(?:\bfrom|จาก)\s*$", prefix) and (
         re.fullmatch(_ISO, phrase.strip(), re.I)
         or phrase.casefold() in {"today", "this day", "yesterday", "tomorrow", "วันนี้", "เมื่อวาน", "พรุ่งนี้"}
     ):
@@ -201,10 +201,20 @@ def requires_period_clarification(
         if context == "ambiguous":
             return True
         if context in {"entity", "none"}:
+            # In a Sales report, an open "from/by <month>" clause can be a
+            # person/company filter or an incomplete period. Never let the
+            # report default silently turn it into the current-month query.
+            if (
+                month_after_for_is_period
+                and context == "entity"
+                and re.search(r"\b(?:sales?)\b|ยอดขาย|รายงานยอดขาย|รายงานขาย", text, re.I)
+                and re.search(r"(?:\b(?:from|by)|(?:จาก|โดย))\s*$", prefix, re.I)
+            ):
+                return True
             return False
         if re.search(r"\bfrom\s*$", prefix) and re.search(r"\b20\d{2}\s*$", phrase):
             return True
-    if re.search(r"\bfrom\s*$", prefix) and re.fullmatch(_ISO, phrase.strip(), re.I):
+    if re.search(r"(?:\bfrom|จาก)\s*$", prefix) and re.fullmatch(_ISO, phrase.strip(), re.I):
         return True
     return parse_period(text, month_after_for_is_period=month_after_for_is_period) is None
 

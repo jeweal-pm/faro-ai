@@ -1,9 +1,11 @@
 import json
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
-from faroai.sales_reports import detect_sales_report_type
+from faroai.sales_reports import detect_sales_report_type, is_sales_overview_prompt, sales_report_arguments
 from faroai.routing import choose_route, is_product_discovery_query, normalize_compact_product_query
 from faroai.prompt_matching import (
     is_compact_catalog_probe,
@@ -11,6 +13,7 @@ from faroai.prompt_matching import (
     suggest_product_empty_result_prompts,
     suggest_prompts,
 )
+from faroai.periods import requires_period_clarification
 from faroai.app import _resolve_short_po_supplier
 from faroai.short_prompts import (
     expand_short_birthday_prompt,
@@ -199,6 +202,84 @@ class ShortPromptPatternTests(unittest.TestCase):
                     self.assertEqual(route["intent"], "live")
                     self.assertEqual(route["tool"], "get_sales_report")
                     self.assertEqual(route["report_type"], expected)
+
+    def test_period_sales_overviews_route_before_jev_in_both_word_orders(self):
+        source = {"id": "gis-1", "integration_key": "gis", "allowed_tools": ["get_sales_report"]}
+        prompts = (
+            "today sales", "sales today", "today sale", "sales last month", "this year sales",
+            "sales in May", "sales May 2026", "sales พ.ย. 2026", "show all sales in May",
+            "latest sales in May", "sales for 2026-12-01 to 2026-12-12", "sales last 10 days",
+            "sales from May to June",
+            "sales from last month", "sales by last 10 days",
+            "ยอดขายวันนี้", "สรุปยอดขายเดือนนี้", "ดูยอดขายวันนี้", "แสดงยอดขายเดือนนี้",
+            "May sales", "sales for May",
+        )
+        with patch("faroai.routing._route_from_jev", side_effect=AssertionError("supported Sales prompts must route before Jev")):
+            for prompt in prompts:
+                with self.subTest(prompt=prompt):
+                    self.assertTrue(is_sales_overview_prompt(prompt))
+                    route = choose_route("tenant", prompt, [source], [], "")
+                    self.assertEqual(route["intent"], "live")
+                    self.assertEqual(route["tool"], "get_sales_report")
+                    self.assertIn("report_types", route)
+
+    def test_ambiguous_or_invalid_period_sales_prompts_do_not_route_to_sales_reports(self):
+        for prompt in (
+            "Born May sales", "May necklace sales", "sales last 400 days", "sales from May",
+            "sales by May", "by May sales", "sales from today", "sales from 2026-12-12",
+            "sales from วันนี้", "sales จาก วันนี้", "sales จาก 2026-12-12",
+            "ยอดขายจากพฤษภาคม", "ยอดขายโดยพฤษภาคม",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertFalse(is_sales_overview_prompt(prompt))
+                self.assertIsNone(detect_sales_report_type(prompt))
+        source = {"id": "gis-1", "integration_key": "gis", "allowed_tools": ["get_sales_report"]}
+        for prompt in (
+            "sales from May", "sales by May", "by May sales", "sales from today",
+            "sales from 2026-12-12", "ยอดขายจากพฤษภาคม", "ยอดขายโดยพฤษภาคม",
+            "sales from วันนี้", "sales จาก วันนี้", "sales จาก 2026-12-12",
+        ):
+            with self.subTest(ambiguous_month_entity=prompt):
+                self.assertTrue(requires_period_clarification(prompt, month_after_for_is_period=True))
+                route = choose_route("tenant", prompt, [source], [], "")
+                self.assertNotEqual(route.get("tool"), "get_sales_report")
+                self.assertNotEqual(route["intent"], "live")
+
+    def test_period_sales_prompts_pass_the_expected_date_range_to_gis(self):
+        today = datetime.now(ZoneInfo("Asia/Bangkok")).date()
+        yesterday = today - timedelta(days=1)
+        start_of_month = today.replace(day=1)
+        end_of_last_month = start_of_month - timedelta(days=1)
+        start_of_last_month = end_of_last_month.replace(day=1)
+        cases = {
+            "today sales": (today, today),
+            "sales today": (today, today),
+            "today sale": (today, today),
+            "sales yesterday": (yesterday, yesterday),
+            "sales last month": (start_of_last_month, end_of_last_month),
+            "this year sales": (today.replace(month=1, day=1), today),
+        }
+        for prompt, (start, end) in cases.items():
+            with self.subTest(prompt=prompt):
+                arguments = sales_report_arguments(prompt, "sales_by_sku")
+                self.assertEqual(arguments["start_date"], start.isoformat())
+                self.assertEqual(arguments["end_date"], end.isoformat())
+
+        may = sales_report_arguments("sales in May", "sales_by_sku")
+        self.assertEqual(may["start_date"], f"{today.year}-05-01")
+        self.assertEqual(may["end_date"], f"{today.year}-05-31")
+        may_after_for = sales_report_arguments("sales for May", "sales_by_sku")
+        self.assertEqual((may_after_for["start_date"], may_after_for["end_date"]),
+                         (f"{today.year}-05-01", f"{today.year}-05-31"))
+        self.assertNotIn("sku", may_after_for)
+        year_month = sales_report_arguments(f"sales May {today.year}", "sales_by_sku")
+        self.assertEqual((year_month["start_date"], year_month["end_date"]),
+                         (f"{today.year}-05-01", f"{today.year}-05-31"))
+        date_range = sales_report_arguments(
+            f"sales {today.year}-01-01 to {today.year}-01-10", "sales_by_sku",
+        )
+        self.assertEqual((date_range["start_date"], date_range["end_date"]),
+                         (f"{today.year}-01-01", f"{today.year}-01-10"))
 
     def test_sales_report_shortcut_explains_missing_tool_instead_of_routing_to_chat(self):
         source = {"id": "gis-1", "integration_key": "gis", "allowed_tools": ["search_products"]}
