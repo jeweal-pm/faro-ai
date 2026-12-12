@@ -38,6 +38,7 @@ from .short_prompts import (
 )
 from .exchange_prompts import parse_exchange_prompt
 from .pos_menu_prompts import match_pos_menu_prompt
+from .periods import requires_period_clarification
 from .base_skills import SkillRegistryError, get_base_skills
 from .settings import settings
 
@@ -848,7 +849,27 @@ def choose_route(
     catalog_probe: bool = False,
     forced_sales_report_type: str | None = None,
 ) -> dict[str, Any]:
+    if requires_period_clarification(message):
+        menu_match = match_pos_menu_prompt(message)
+        if menu_match:
+            return {
+                "intent": "period_clarification", "module": menu_match.get("module"),
+                "source_id": None, "tool": None, "candidate_id": None,
+                "decision_used": False,
+            }
+        if re.search(r"\b(?:sale|sales)\b|ยอดขาย", message, re.I):
+            return {
+                "intent": "period_clarification", "module": "Sales",
+                "source_id": None, "tool": None, "candidate_id": None,
+                "decision_used": False,
+            }
     menu_match = match_pos_menu_prompt(message)
+    if menu_match and menu_match.get("period_conflict"):
+        return {
+            "intent": "period_clarification", "module": menu_match.get("module"),
+            "source_id": None, "tool": None, "candidate_id": None,
+            "decision_used": False,
+        }
     if menu_match and menu_match.get("module") == "Catalog":
         eligible = [
             source for source in sources

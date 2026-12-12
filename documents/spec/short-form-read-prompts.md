@@ -1,8 +1,9 @@
 # Short-form read prompts
 
-- **Status:** Initial implementation
+- **Status:** Active; period normalization is extended by ADR-0074
 - **Date:** 2026-11-18
 - **Related ADR:** [ADR-0065](../adr/0065-safe-short-form-read-prompts.md)
+- **Period behavior:** [ADR-0074](../adr/0074-period-aware-module-prompts.md)
 - **Related follow-up design:** [Module capability descriptors](module-capability-descriptors-and-intent-mapping.md#54-post-answer-related-follow-up-prompts)
 - **Prompt catalog:** [300 tested patterns](../../example-prompt/short-form-prompt-patterns.md)
 - **GIS MCP audit:** [timestamped tool/schema review](../../chat_log/team_agent_qa/2026-11-18-1626-gis-mcp-short-prompt-audit.md)
@@ -10,6 +11,61 @@
 ## Goal
 
 Let users ask common read-only GIS questions in two to five whitespace-separated words, while retaining tenant isolation, explicit tool permissions, verified GIS values, and existing mutation safeguards.
+
+## Period-aware module prompts
+
+For a date-capable module, a recognized period can come before or after the module phrase and can coexist with the supported filters. These forms must resolve to the same request: `today sales`, `sales today`, `today sale`, and `sale today`. The same position rule applies to the date-filtered POS menu modules, for example `yesterday exchange` and `exchange yesterday`, `last month appointments` and `appointments last month`. Module singular/plural aliases are normalized where the module parser recognizes them.
+
+The period parser uses Asia/Bangkok calendar dates and an inclusive range capped at 366 calendar days. It recognizes:
+
+- Relative days: `today`, `yesterday`; `tomorrow` for future-facing fields.
+- Calendar periods: `this/current/last/previous/next week`, `month`, `quarter`, and `year`; `calendar` may appear before the period unit.
+- To-date forms: WTD, MTD, QTD, YTD and their long forms.
+- Rolling periods: `last/past N days`, `weeks`, `months`, `quarters`, or `years`, only when the resolved range fits the 366-day cap.
+- Named months with optional year, quarter labels such as `Q1 2026`, calendar years such as `in 2026`, exact ISO dates, ISO date ranges, and named-month ranges.
+- Thai equivalents for relative days, weeks, months, quarters, years, and to-date forms.
+
+`last month/week/quarter/year` means the previous completed calendar period; `past N ...` includes today. Historical activity in a current period ends today. Every to-date form (WTD/MTD/QTD/YTD) always ends today, including due, delivery, expiry, and appointment fields. An unqualified `this month/week/quarter/year` on those future-facing fields may include the remaining dates in that calendar period. `from today`, an open-ended date operator, conflicting periods or date-field cues, invalid dates, and ranges over 366 calendar days must ask a short clarification or return a clear unsupported-period response. They must never fall back to the default month or to an unfiltered list.
+
+Named-month tokens require context so a person or supplier named May is not mistaken for a date. Accept clear forms such as `May sales`, `sales in May`, and `appointments for May`; keep `receipts from May` as a supplier lookup. If a module is clear but the month might also be part of a name (such as `Born May receipts`), ask which meaning is intended. Ignore month names embedded in unrelated values such as `May necklace`.
+
+### Date-capable GIS read modules
+
+| Module/tool family | Default date field | Supported explicit date dimensions |
+|---|---|---|
+| Sales reports (`get_sales_report`) | Report's sales date range | Inclusive `start_date` / `end_date`; all report menu types accept the bounded period, with Stock Aging only filtered when a period is explicit |
+| POS transactions | `transaction_date` | `created_at`, `transaction_date` |
+| Custom orders | `created_at` | `created_at`, `due_date`, `delivery_date` |
+| Exchange transactions | `transaction_date` | `created_at`, `transaction_date` |
+| Refund transactions | `transaction_date` | `created_at`, `transaction_date` |
+| Reservations | `created_at` | `created_at`, `delivery_date` |
+| Inventory receipts / Receive | `created_at` | `created_at`, `delivery_date` |
+| Repair orders | `created_at` | `created_at`, `delivery_date` |
+| Customer transactions | `transaction_date` | `created_at`, `transaction_date` |
+| Wishlists | `created_at` | `created_at`, `updated_at` |
+| Quotations | `created_at` | `created_at`, `transaction_date`, `due_date` (expiry is represented by GIS `due_date`) |
+| Gift Cards | `created_at` | `created_at`, `expiry_date` |
+| Appointments | `appointment_date` | `created_at`, `appointment_date` |
+| Location Zones | `created_at` | `created_at`, `updated_at` |
+
+Date-field cues must match the module's listed contract. For example, `delivery date exchange` and `expiry date appointment` are unsupported combinations; the server must identify the unsupported field instead of returning an apparent zero. Two different cues such as `created and delivery date today` must be clarified; never silently use the first cue. A module noun by itself is not an extra date-field cue, so `appointments created date today` uses `created_at`; the default appointment date applies only when no date dimension is stated. Date filters remain tenant scoped and the GIS service still enforces the signed user's View permission and authorized locations.
+
+The following are not historical/date-filtered in the current MCP contract: purchase orders and PO Outstanding, catalog product/image search, physical stock quick view, supplier/location master lookups, and customer birthday recurrence. Birthday prompts keep their dedicated upcoming/annual-birthday rules. A current stock lookup is a snapshot; a historical stock report requires a separate GIS data contract.
+
+### Adjacent modifiers and response shape
+
+Recognize module intent first, then preserve supported modifiers that appear before or after it. If the same token could be a date or a name, resolve it using the module and nearby grammar; when ambiguity remains, ask a narrow question rather than guessing:
+
+| Modifier | Example | Expected behavior |
+|---|---|---|
+| Entity/name | `Born birthday`, `appointments for Alice`, `receipts from May`, `Ham PO` | Keep as literal tenant-scoped search text; resolve identifiers only from authorized GIS results; do not reinterpret a labeled name as a month |
+| Status | `pending receipts this month`, `cancelled appointments today` | Apply only module-specific status values supported by the tool |
+| Product/record identifier | `refund CLEO-B1 yesterday`, `exchange EX-123 today` | Use only the declared SKU/reference filter; never infer an ObjectId |
+| Location | `sales today at Central World`, `receipts at Central World last month` | Resolve inside the GIS user's allowed locations; no broader fallback if unresolved or ambiguous |
+| Date dimension | `updated wishlists this month`, `delivery custom orders next week`, `created and delivery date today` | Use only one supported field; ask which field when the prompt names conflicting dimensions |
+| Presentation | `list`, `count`, `summary`, `top 10`, `page 2` | Honor only if the GIS tool supplies that shape/count/page; do not fabricate aggregates from a partial page |
+
+Successful responses state the effective period and date dimension. A true zero-result response is separate from unsupported filters, denied permissions/tool approvals, and MCP/transport failures. Unknown modifiers remain visible in an unsupported response or trigger a narrow clarification; they are not silently discarded.
 
 ## Current short-form support
 

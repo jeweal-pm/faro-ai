@@ -46,6 +46,7 @@ from .sales_reports import (
     is_sales_overview_prompt,
     sales_report_arguments,
 )
+from .periods import requires_period_clarification
 from .exchange_prompts import parse_exchange_prompt
 from .short_prompts import (expand_short_birthday_prompt, expand_short_po_prompt, is_bare_po_module_prompt,
                             is_explicit_po_approval_request, is_po_outstanding_request,
@@ -85,24 +86,69 @@ def _fetch_sales_report_overview(
     """Fetch every configured sales-menu report with bounded parallelism."""
     def fetch(report_type: str) -> dict[str, Any]:
         arguments = sales_report_arguments(message, report_type, limit=10)
+        requested_period = {
+            "start_date": arguments.get("start_date"),
+            "end_date": arguments.get("end_date"),
+        } if arguments.get("start_date") and arguments.get("end_date") else None
         result = call_live_tool(
             tenant_id, source, "get_sales_report", message, lang,
             tool_arguments=arguments,
         )
         report = result.get("sales_report") if result.get("success") else None
         if isinstance(report, dict) and report.get("report_type") == report_type and isinstance(report.get("data"), list):
-            return {**report, "status": "success"}
+            return {**report, "status": "success", "requested_period": requested_period}
         return {
             "report_type": report_type,
             "status": "unavailable",
             "data": None,
             "error_code": _sales_report_error_code(result.get("error")),
+            "requested_period": requested_period,
         }
 
     # GIS MCP currently accepts one report_type per invocation. Bound fan-out
     # so the overview stays responsive without opening eleven MCP sessions at once.
     with ThreadPoolExecutor(max_workers=min(4, len(SALES_OVERVIEW_REPORT_TYPES))) as executor:
         return list(executor.map(fetch, SALES_OVERVIEW_REPORT_TYPES))
+
+
+def _period_context_from_tool_arguments(
+    arguments: Any,
+    *,
+    default_field: str = "created_at",
+) -> dict[str, str] | None:
+    """Return the exact period and date dimension sent to a GIS read tool."""
+    if not isinstance(arguments, dict):
+        return None
+    filters = arguments.get("filters") if isinstance(arguments.get("filters"), dict) else arguments
+    start_date, end_date = filters.get("start_date"), filters.get("end_date")
+    if not (isinstance(start_date, str) and isinstance(end_date, str)
+            and re.fullmatch(r"\d{4}-\d{2}-\d{2}", start_date)
+            and re.fullmatch(r"\d{4}-\d{2}-\d{2}", end_date)):
+        return None
+    field = filters.get("date_field")
+    if not isinstance(field, str):
+        field = default_field
+    return {"start_date": start_date, "end_date": end_date, "date_field": field}
+
+
+def _period_context_label(period: dict[str, str] | None, lang: str) -> str:
+    if not period:
+        return ""
+    labels = {
+        "created_at": {"th": "วันที่สร้าง", "en": "created date", "fr": "date de création"},
+        "transaction_date": {"th": "วันที่ทำรายการ", "en": "transaction date", "fr": "date de transaction"},
+        "due_date": {"th": "วันครบกำหนด", "en": "due date", "fr": "date d’échéance"},
+        "delivery_date": {"th": "วันส่งมอบ", "en": "delivery date", "fr": "date de livraison"},
+        "expiry_date": {"th": "วันหมดอายุ", "en": "expiry date", "fr": "date d’expiration"},
+        "appointment_date": {"th": "วันนัดหมาย", "en": "appointment date", "fr": "date du rendez-vous"},
+        "updated_at": {"th": "วันที่อัปเดต", "en": "updated date", "fr": "date de mise à jour"},
+    }
+    label = labels.get(period.get("date_field", ""), labels["created_at"])[lang]
+    if lang == "th":
+        return f" ({label} {period['start_date']} ถึง {period['end_date']})"
+    if lang == "fr":
+        return f" ({label} du {period['start_date']} au {period['end_date']})"
+    return f" ({label} {period['start_date']} through {period['end_date']})"
 
 app = FastAPI(title="FaroAI Internal AI Service", docs_url=None, redoc_url=None)
 qdrant = QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key, timeout=5)
@@ -4747,6 +4793,24 @@ def chat(request: ChatRequest) -> dict[str, Any]:
         # Keep explicit Exchange searches separate from shopping preferences and
         # Jev classification; Exchange is a GIS transaction lookup.
         route_message = message
+    period_menu_match = match_pos_menu_prompt(route_message)
+    has_sales_subject = bool(re.search(r"\b(?:sale|sales)\b|ยอดขาย", route_message, re.I))
+    period_or_field_conflict = bool(
+        requires_period_clarification(
+            route_message, month_after_for_is_period=has_sales_subject,
+        ) or (period_menu_match and period_menu_match.get("period_conflict"))
+    )
+    if period_or_field_conflict and (period_menu_match or has_sales_subject):
+        answer = {
+            "th": "ช่วงเวลาหรือชนิดวันที่ที่ต้องการดูยังไม่ชัดเจนหรือขัดกัน กรุณาระบุช่วงเวลาเดียว และเลือกวันที่ให้ชัด เช่น วันที่สร้างหรือวันที่ส่งมอบ: `sales from 2026-11-01 to 2026-11-30`",
+            "en": "The time range or date field is unclear or conflicting. Please specify one complete period and, if needed, one date field such as created or delivery date; for example, `sales from 2026-11-01 to 2026-11-30`.",
+            "fr": "La période ou le champ de date est ambigu ou contradictoire. Indiquez une période complète et, si nécessaire, un seul champ de date, par exemple `sales from 2026-11-01 to 2026-11-30`.",
+        }[lang]
+        return {"answer": answer, "products": [], "search": None,
+                "pos_menu_records": None, "sales_report": None,
+                "intent": "period_clarification", "sources": [], "suggestions": [],
+                "prompt_suggestions": [], "ai": False, "decision_used": False,
+                "learning_candidate_recorded": False}
     raw_page_report_type = request.state.get("sales_report_type")
     raw_page_number = request.state.get("sales_report_page")
     requested_sales_page_type = None
@@ -5232,12 +5296,20 @@ def chat(request: ChatRequest) -> dict[str, Any]:
                         "search": None, "intent": "live", "sources": [], "suggestions": [],
                         "prompt_suggestions": [], "ai": False, "decision_used": False,
                         "learning_candidate_recorded": False}
+            exchange_period = _period_context_from_tool_arguments(
+                route.get("tool_arguments"), default_field="transaction_date",
+            )
+            if exchange_period is None and isinstance(exchange.get("filters"), dict):
+                exchange_period = _period_context_from_tool_arguments(
+                    exchange.get("filters"), default_field="transaction_date",
+                )
+            period_label = _period_context_label(exchange_period, lang)
             if route.get("exchange_kind") == "count":
-                answer = (f"Found {total} Exchange transaction(s) for the requested period." if lang == "en"
-                          else f"พบรายการ Exchange {total} รายการในช่วงเวลาที่ระบุค่ะ" if lang == "th"
-                          else f"{total} transaction(s) Exchange trouvées pour la période demandée.")
+                answer = (f"Found {total} Exchange transaction(s){period_label}." if lang == "en"
+                          else f"พบรายการ Exchange {total} รายการ{period_label}ค่ะ" if lang == "th"
+                          else f"{total} transaction(s) Exchange trouvées{period_label}.")
                 return {"answer": answer, "products": [], "exchange_transactions": None,
-                        "search": {"resultCount": total, "filters": exchange.get("filters")},
+                        "search": {"resultCount": total, "filters": exchange_period or exchange.get("filters")},
                         "intent": "live", "sources": ([{"label": clean_text(str(live_source.get("name", "GIS")), 120), "kind": "mcp"}] if live_source else []),
                         "suggestions": [], "prompt_suggestions": [], "ai": False,
                         "decision_used": False, "learning_candidate_recorded": False}
@@ -5247,17 +5319,19 @@ def chat(request: ChatRequest) -> dict[str, Any]:
             shown_label_th = "บรรทัด" if isinstance(page_lines, int) else "รายการ"
             answer = (
                 f"Found {total} Exchange transaction(s); showing {shown_count} {shown_label_en}"
+                + period_label
                 + (f" on page {pagination['page']} of {pagination['total_pages']}." if isinstance(pagination.get("page"), int) and isinstance(pagination.get("total_pages"), int) else ".")
                 if rows else "No Exchange transactions were found for the requested period."
             ) if lang == "en" else (
                 f"พบรายการ Exchange {total} รายการ แสดง {shown_count} {shown_label_th}"
+                + period_label
                 + (f" หน้า {pagination['page']} จาก {pagination['total_pages']}" if isinstance(pagination.get("page"), int) and isinstance(pagination.get("total_pages"), int) else "")
                 + " ค่ะ" if rows else "ไม่พบรายการ Exchange ในช่วงเวลาที่ระบุค่ะ"
             )
             if isinstance(page_lines, int) and page_lines != len(rows):
                 answer += (f" GIS reports {page_lines} lines for this page." if lang == "en" else f" GIS รายงาน {page_lines} บรรทัดในหน้านี้ค่ะ")
             return {"answer": answer, "products": [], "exchange_transactions": exchange,
-                    "search": {"resultCount": total, "filters": exchange.get("filters")},
+                        "search": {"resultCount": total, "filters": exchange_period or exchange.get("filters")},
                     "intent": "live", "sources": ([{"label": clean_text(str(live_source.get("name", "GIS")), 120), "kind": "mcp"}] if live_source else []),
                     "suggestions": [], "prompt_suggestions": [], "ai": False,
                     "decision_used": False, "learning_candidate_recorded": False}
@@ -5314,22 +5388,24 @@ def chat(request: ChatRequest) -> dict[str, Any]:
                         "suggestions": [], "prompt_suggestions": [], "ai": False,
                         "decision_used": False, "learning_candidate_recorded": False}
             title = clean_text(str(records.get("title") or route.get("menu_module") or "GIS records"), 120)
+            menu_period = _period_context_from_tool_arguments(route.get("tool_arguments"))
+            period_label = _period_context_label(menu_period, lang)
             if rows:
                 first_record = offset + 1
                 last_record = offset + len(rows)
-                answer = (f"Found {total} {title} record(s); showing {first_record}–{last_record}."
+                answer = (f"Found {total} {title} record(s){period_label}; showing {first_record}–{last_record}."
                           if lang == "en" else
-                          f"พบ {title} {total} รายการ แสดงรายการที่ {first_record}–{last_record} ค่ะ")
+                          f"พบ {title} {total} รายการ{period_label} แสดงรายการที่ {first_record}–{last_record} ค่ะ")
             elif total == 0:
-                answer = (f"No {title} records matched your request." if lang == "en"
-                          else f"ไม่พบข้อมูล {title} ที่ตรงกับคำค้นค่ะ")
+                answer = (f"No {title} records matched your request{period_label}." if lang == "en"
+                          else f"ไม่พบข้อมูล {title}{period_label} ที่ตรงกับคำค้นค่ะ")
             else:
                 page = (offset // limit) + 1
-                answer = (f"No {title} records are on page {page}; GIS reports {total} matching record(s) in total."
+                answer = (f"No {title} records are on page {page}{period_label}; GIS reports {total} matching record(s) in total."
                           if lang == "en" else
-                          f"หน้านี้ไม่มีข้อมูล {title} โดย GIS รายงานว่ามีทั้งหมด {total} รายการค่ะ")
+                          f"หน้านี้ไม่มีข้อมูล {title}{period_label} โดย GIS รายงานว่ามีทั้งหมด {total} รายการค่ะ")
             return {"answer": answer, "products": [], "pos_menu_records": records,
-                    "search": {"resultCount": total, "filters": request.state},
+                    "search": {"resultCount": total, "filters": menu_period or request.state},
                     "intent": "live", "sources": ([{"label": clean_text(str(live_source.get("name", "GIS")), 120), "kind": "mcp"}]
                                                          if live_source else []),
                     "suggestions": [], "prompt_suggestions": [], "ai": False,
@@ -5485,6 +5561,11 @@ def chat(request: ChatRequest) -> dict[str, Any]:
                     "learning_candidate_recorded": False}
         if is_sales_report:
             if is_sales_report_overview:
+                overview_arguments = sales_report_arguments(sales_report_prompt, report_types[0], limit=10)
+                overview_period = _period_context_from_tool_arguments(
+                    overview_arguments, default_field="transaction_date",
+                )
+                period_label = _period_context_label(overview_period, lang)
                 sales_reports = _fetch_sales_report_overview(
                     tenant_id, live_source, sales_report_prompt, lang,
                 ) if live_source else [
@@ -5493,10 +5574,10 @@ def chat(request: ChatRequest) -> dict[str, Any]:
                     for report_type in report_types
                 ]
                 return {
-                    "answer": {"th": "รายงานยอดขาย", "en": "Sales overview", "fr": "Aperçu des ventes"}[lang],
+                    "answer": {"th": "รายงานยอดขาย", "en": "Sales overview", "fr": "Aperçu des ventes"}[lang] + period_label,
                     "products": [], "sales_report": None, "sales_reports": sales_reports,
                     "sales_report_prompt": sales_report_prompt,
-                    "search": {"filters": request.state},
+                    "search": {"filters": overview_period or request.state},
                     "intent": "live", "sources": ([{"label": clean_text(str(live_source.get("name", "GIS")), 120), "kind": "mcp"}]
                                                         if live_source else []),
                     "suggestions": [], "prompt_suggestions": [], "ai": False,
@@ -5533,6 +5614,15 @@ def chat(request: ChatRequest) -> dict[str, Any]:
                 "sales_by_stock_aging": {"th": "รายงานอายุสต็อก", "en": "Sales by Stock Aging", "fr": "Ancienneté du stock"},
             }
             report_title = report_titles[sales_report["report_type"]][lang]
+            sales_period = _period_context_from_tool_arguments(
+                report_arguments, default_field="transaction_date",
+            )
+            period_label = _period_context_label(sales_period, lang)
+            sales_report = {
+                **sales_report,
+                **({"requested_period": sales_period} if sales_period else {}),
+            }
+            report_title += period_label
             prompt_choices = [] if sales_report.get("data") else suggest_prompts(message, sources, request.scopes, empty_module="sales")
             if prompt_choices:
                 report_title = "No rows were returned for this report. Did you mean one of these?"
@@ -5540,7 +5630,7 @@ def chat(request: ChatRequest) -> dict[str, Any]:
             return {"answer": report_title, "products": [], "sales_report": sales_report,
                     **({"sales_reports": [page_report_payload],
                         "sales_report_prompt": sales_report_prompt} if requested_sales_page_type else {}),
-                    "search": {"resultCount": len(sales_report.get("data", [])), "filters": request.state},
+                    "search": {"resultCount": len(sales_report.get("data", [])), "filters": sales_period or request.state},
                     "intent": "live", "sources": ([{"label": clean_text(str(live_source.get("name", "GIS")), 120), "kind": "mcp"}]
                                                        if live_source else []),
                     "suggestions": [], "prompt_suggestions": prompt_choices, "ai": False, "decision_used": bool(route.get("decision_used")),

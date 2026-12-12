@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, timedelta
-from zoneinfo import ZoneInfo
+from datetime import date
+
+from .periods import parse_period
 
 
 _WRITE_INTENT = re.compile(
@@ -29,39 +30,9 @@ _EXCHANGE_LIST_REQUEST = re.compile(
 
 
 def _period(message: str, today: date) -> tuple[str, str] | None:
-    """Return an inclusive calendar range for supported date phrases."""
-    text = message.casefold()
-    explicit_range = re.search(
-        r"\b(20\d{2}-\d{2}-\d{2})\s+(?:to|through|until)\s+(20\d{2}-\d{2}-\d{2})\b",
-        text,
-    )
-    if explicit_range:
-        try:
-            start = date.fromisoformat(explicit_range.group(1))
-            end = date.fromisoformat(explicit_range.group(2))
-            if start <= end:
-                return start.isoformat(), end.isoformat()
-        except ValueError:
-            return None
-    if re.search(r"\b(?:today)\b|วันนี้", text):
-        return today.isoformat(), today.isoformat()
-    if re.search(r"\b(?:yesterday)\b|เมื่อวาน", text):
-        yesterday = today - timedelta(days=1)
-        return yesterday.isoformat(), yesterday.isoformat()
-    if re.search(r"\b(?:this month|current month)\b|เดือนนี้|เดือนปัจจุบัน", text):
-        return today.replace(day=1).isoformat(), today.isoformat()
-    if re.search(r"\b(?:last month|previous month)\b|เดือนก่อน|เดือนที่แล้ว", text):
-        first_this_month = today.replace(day=1)
-        last_month = first_this_month - timedelta(days=1)
-        return last_month.replace(day=1).isoformat(), last_month.isoformat()
-    exact = re.search(r"\b(?:date\s+)?(20\d{2}-\d{2}-\d{2})\b", text)
-    if exact:
-        try:
-            day = date.fromisoformat(exact.group(1)).isoformat()
-            return day, day
-        except ValueError:
-            return None
-    return None
+    """Return one shared, inclusive historical period range."""
+    parsed = parse_period(message, today=today)
+    return parsed.as_iso() if parsed else None
 
 
 def parse_exchange_prompt(message: str, *, today: date | None = None) -> dict[str, object] | None:
@@ -74,7 +45,11 @@ def parse_exchange_prompt(message: str, *, today: date | None = None) -> dict[st
     text = " ".join(message.strip().split())
     if not text or not _EXCHANGE.search(text) or _WRITE_INTENT.search(text):
         return None
-    today = today or datetime.now(ZoneInfo("Asia/Bangkok")).date()
+    if today is None:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        today = datetime.now(ZoneInfo("Asia/Bangkok")).date()
     folded = text.casefold().strip(" .?!")
     filters: dict[str, object] = {"page": 1, "limit": 100}
     page_match = re.search(r"\bpage\s+(\d+)\b", folded)

@@ -8,10 +8,10 @@ actor's module View permission.
 from __future__ import annotations
 
 import re
-import calendar
-from datetime import date, datetime, timedelta
+from datetime import date
 from typing import Any
-from zoneinfo import ZoneInfo
+
+from .periods import parse_period, remove_period_phrases, requires_period_clarification
 
 
 _MUTATING_ACTION = re.compile(
@@ -79,7 +79,7 @@ _LEADING_MODULE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Exchange", re.compile(r"^(?:exchanges?\b|recent\s+exchanges\b)", re.I)),
     ("Refund", re.compile(r"^refunds?\b", re.I)),
     ("Reserve", re.compile(r"^(?:reservations?\b|reserve\b)", re.I)),
-    ("Receive", re.compile(r"^(?:receipts?\b|received\s+stock\b|inventory\s+received\b|stock\s+receiving\b)", re.I)),
+    ("Receive", re.compile(r"^(?:receipts?\b|(?:inventory|stock)\s+receipts?\b|received\s+stock\b|inventory\s+received\b|stock\s+receiving\b)", re.I)),
     ("Customer", re.compile(r"^customers?\b", re.I)),
     ("Quotation", re.compile(r"^quotations?\b", re.I)),
     ("Gift Card", re.compile(r"^gift\s+cards?\b", re.I)),
@@ -166,92 +166,59 @@ _CONNECTOR_WORDS = frozenset({
     "please", "show", "list", "find", "search", "get", "display", "view", "open", "look", "up",
     "me", "all", "by", "for", "at", "from", "of", "with", "in", "on", "and", "to", "the", "a", "an",
 })
-_RELATIVE_DATE = re.compile(
-    r"\b(?:today|yesterday|tomorrow|this\s+week|last\s+week|next\s+week|this\s+month|last\s+month|"
-    r"next\s+month|this\s+year|last\s+year|year\s+to\s+date|ytd)\b", re.I,
-)
 _ISO_DATE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
-_YEAR = re.compile(r"\b(20\d{2})\b")
 _STATUS = re.compile(r"\b(in\s+transit|transit|received|completed|pending|confirmed|cancelled|canceled|open|closed)\b", re.I)
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,80}$")
 
 
-def _month_bounds(year: int, month: int) -> tuple[date, date]:
-    return date(year, month, 1), date(year, month, calendar.monthrange(year, month)[1])
+_FUTURE_DATE_FIELDS = frozenset({"due_date", "delivery_date", "expiry_date", "appointment_date"})
 
 
-def _date_range(query: str) -> tuple[str, str] | None:
-    """Resolve explicit ISO dates and common relative ranges in Bangkok time."""
-    explicit = _ISO_DATE.search(query)
-    if explicit:
-        try:
-            value = date.fromisoformat(explicit.group(1))
-            return value.isoformat(), value.isoformat()
-        except ValueError:
-            return None
-
-    today = datetime.now(ZoneInfo("Asia/Bangkok")).date()
-    lowered = query.casefold()
-    if "today" in lowered:
-        return today.isoformat(), today.isoformat()
-    if "yesterday" in lowered:
-        value = today - timedelta(days=1)
-        return value.isoformat(), value.isoformat()
-    if "tomorrow" in lowered:
-        value = today + timedelta(days=1)
-        return value.isoformat(), value.isoformat()
-    if "this week" in lowered or "last week" in lowered or "next week" in lowered:
-        monday = today - timedelta(days=today.weekday())
-        if "last week" in lowered:
-            monday -= timedelta(days=7)
-        elif "next week" in lowered:
-            monday += timedelta(days=7)
-        return monday.isoformat(), (monday + timedelta(days=6)).isoformat()
-    if "this month" in lowered or "last month" in lowered or "next month" in lowered:
-        year, month = today.year, today.month
-        if "last month" in lowered:
-            month -= 1
-            if month == 0:
-                month, year = 12, year - 1
-        elif "next month" in lowered:
-            month += 1
-            if month == 13:
-                month, year = 1, year + 1
-        start, end = _month_bounds(year, month)
-        return start.isoformat(), end.isoformat()
-    if "last year" in lowered:
-        year = today.year - 1
-        return date(year, 1, 1).isoformat(), date(year, 12, 31).isoformat()
-    if "this year" in lowered or "year to date" in lowered or re.search(r"\bytd\b", lowered):
-        return date(today.year, 1, 1).isoformat(), today.isoformat()
-    year = _YEAR.search(query)
-    if year:
-        value = int(year.group(1))
-        return date(value, 1, 1).isoformat(), date(value, 12, 31).isoformat()
-    return None
+def _date_range(query: str, module: str, date_field: str | None = None) -> tuple[str, str] | None:
+    """Resolve one unambiguous period using the field's historical/future meaning."""
+    parsed = parse_period(query, future_facing=date_field in _FUTURE_DATE_FIELDS)
+    return parsed.as_iso() if parsed else None
 
 
 def _date_field_for(module: str, query: str) -> str | None:
     lowered = query.casefold()
-    if module == "Quotation" and re.search(r"\b(?:expiry|expire|expires|expiring|expired)\b", lowered):
-        requested = "due_date"
-    elif re.search(r"\b(?:expiry|expire|expires|expiring|expired)\b", lowered):
-        requested = "expiry_date"
-    elif re.search(r"\b(?:due|overdue)\b", lowered):
-        requested = "due_date"
-    elif re.search(r"\b(?:delivery|promised|pickup)\b", lowered):
-        requested = "delivery_date"
-    elif re.search(r"\b(?:updated|update)\b", lowered):
-        requested = "updated_at"
-    elif module == "Appointment" or re.search(r"\b(?:appointment|schedule)\b", lowered):
+    fields = _DATE_FIELDS.get(module, frozenset())
+    explicit = _explicit_date_field_cues(module, lowered)
+    if len(explicit) > 1:
+        return None
+    if explicit:
+        requested = explicit[0]
+    elif module == "Appointment":
         requested = "appointment_date"
     elif module in {"POS", "Exchange", "Refund", "Customer"}:
         requested = "transaction_date"
-    elif module == "Quotation" and re.search(r"\b(?:date|dated|issued)\b", lowered):
-        requested = "transaction_date"
     else:
         requested = "created_at"
-    return requested if requested in _DATE_FIELDS.get(module, frozenset()) else None
+    return requested if requested in fields else None
+
+
+def _explicit_date_field_cues(module: str, lowered_query: str) -> list[str]:
+    cues: list[str] = []
+    if re.search(r"\b(?:created|creation)(?:\s+date)?\b", lowered_query):
+        cues.append("created_at")
+    if re.search(r"\b(?:updated|update)(?:\s+date)?\b", lowered_query):
+        cues.append("updated_at")
+    if module == "Quotation" and re.search(r"\b(?:expiry|expire|expires|expiring|expired|due|overdue)\b", lowered_query):
+        cues.append("due_date")
+    else:
+        if re.search(r"\b(?:expiry|expire|expires|expiring|expired)\b", lowered_query):
+            cues.append("expiry_date")
+        if re.search(r"\b(?:due|overdue)\b", lowered_query):
+            cues.append("due_date")
+    if re.search(r"\b(?:delivery|promised|pickup)\b", lowered_query):
+        cues.append("delivery_date")
+    if module == "Appointment" and re.search(r"\b(?:appointment|schedule)\s+date\b", lowered_query):
+        cues.append("appointment_date")
+    if re.search(r"\b(?:transaction|exchange|refund)\s+date\b", lowered_query):
+        cues.append("transaction_date")
+    if module == "Quotation" and re.search(r"\b(?:date|dated|issued)\b", lowered_query):
+        cues.append("transaction_date")
+    return list(dict.fromkeys(cues))
 
 
 def _name_value(patterns: tuple[str, ...], query: str) -> str | None:
@@ -268,8 +235,8 @@ def _module_filters(module: str, query: str) -> dict[str, Any]:
     allowed = _FILTER_KEYS.get(module, frozenset())
     filters: dict[str, Any] = {}
 
-    date_range = _date_range(query) if allowed else None
-    date_field = _date_field_for(module, query) if date_range else None
+    date_field = _date_field_for(module, query) if allowed else None
+    date_range = _date_range(query, module, date_field) if allowed else None
     if date_range and date_field and {"start_date", "end_date", "date_field"}.issubset(allowed):
         filters.update(start_date=date_range[0], end_date=date_range[1], date_field=date_field)
 
@@ -282,8 +249,10 @@ def _module_filters(module: str, query: str) -> dict[str, Any]:
             r"purchase\s+categories|transaction\s+count|first\s+purchase|latest\s+transaction|account\s+activity|"
             r"purchase\s+summary|loyalty\s+balance|returns\s+history|quotations|payment\s+status|transaction\s+totals|"
             r"order\s+history|account\s+summary|purchase\s+frequency|outstanding\s+amount)\s+(.+)$",
-            r"^(?:reservation|appointment|repair|quotation)\s+for\s+(.+)$",
+            r"^(?:reservations?|appointments?|repairs?|quotations?)\s+for\s+(.+)$",
         ), query)
+        if customer and date_range and not remove_period_phrases(customer):
+            customer = None
         if customer:
             filters["customer_name"] = customer
 
@@ -291,6 +260,8 @@ def _module_filters(module: str, query: str) -> dict[str, Any]:
         supplier = _name_value((r"\b(?:receipt|receipts)\s+for\s+supplier\s+(.+)$",
                                 r"\breceipts?\s+from\s+(.+)$",
                                 r"^receipt\s+for\s+(.+)$"), query)
+        if supplier and date_range:
+            supplier = remove_period_phrases(supplier) or None
         if supplier:
             filters["supplier_name"] = supplier
 
@@ -382,9 +353,8 @@ def _residual_query(module: str, query: str, filters: dict[str, Any]) -> str:
     """Keep search words that matter, removing module boilerplate and extracted values."""
     value = _READ_VERB.sub("", _PAGE_NUMBER.sub("", query), count=1)
     if {"start_date", "end_date"}.issubset(filters):
+        value = remove_period_phrases(value)
         value = _ISO_DATE.sub(" ", value)
-        value = _RELATIVE_DATE.sub(" ", value)
-        value = re.sub(r"\b20\d{2}\b", " ", value)
         value = re.sub(r"\b(?:date|dated|on|during|in)\b", " ", value, flags=re.I)
         date_field = filters.get("date_field")
         date_cues = {
@@ -452,6 +422,16 @@ def match_pos_menu_prompt(message: str) -> dict[str, Any] | None:
     limit, offset = _page_arguments(query)
     subject = _READ_VERB.sub("", query, count=1).strip()
     module_hint = next((name for name, pattern in _LEADING_MODULE_PATTERNS if pattern.search(subject)), None)
+    # A bare POS module phrase is intentionally conservative in the general
+    # matcher. Permit it after a period only when the shared parser confirms
+    # exactly one unambiguous period (e.g. "today POS"), then inspect the
+    # remaining text for a leading module name.
+    if module_hint is None and parse_period(subject) is not None:
+        period_stripped_subject = remove_period_phrases(subject)
+        module_hint = next(
+            (name for name, pattern in _LEADING_MODULE_PATTERNS if pattern.search(period_stripped_subject)),
+            None,
+        )
     candidates = [(module_hint, None)] if module_hint else list(_MENU_PATTERNS)
     for module, pattern in candidates:
         if module is None or (pattern is not None and not pattern.search(query)):
@@ -476,5 +456,7 @@ def match_pos_menu_prompt(message: str) -> dict[str, Any] | None:
             "view_module": _VIEW_MODULES.get(module, module),
             "tool": _TOOLS[module],
             "arguments": arguments,
+            "period_conflict": (requires_period_clarification(query)
+                                or len(_explicit_date_field_cues(module, query.casefold())) > 1),
         }
     return None
