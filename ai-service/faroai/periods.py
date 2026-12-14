@@ -68,6 +68,7 @@ _MONTH_RANGE_RE = re.compile(
 _PERIOD_RE = re.compile(
     rf"(?<![A-Za-z0-9])(?:"
     rf"(?:from\s+|between\s+)?(?:{_MONTH_PATTERN})(?:\s+20\d{{2}})?\s+(?:to|through|until|and|[–—])\s+(?:{_MONTH_PATTERN})(?:\s+20\d{{2}})?|"
+    rf"monthly|รายเดือน|"
     rf"today|yesterday|tomorrow|this\s+day|"
     rf"(?:this|current|last|previous|next)\s+(?:calendar\s+)?(?:week|month|quarter|year)|"
     rf"(?:week|month|quarter|year)\s+to\s+date|wtd|mtd|qtd|ytd|"
@@ -363,7 +364,8 @@ def _parse_single_phrase(phrase: str, today: date, *, future_facing: bool) -> Da
         "this week": "this_week", "current week": "this_week", "สัปดาห์นี้": "this_week", "อาทิตย์นี้": "this_week",
         "last week": "last_week", "previous week": "last_week", "สัปดาห์ก่อน": "last_week", "อาทิตย์ก่อน": "last_week",
         "next week": "next_week", "สัปดาห์หน้า": "next_week", "อาทิตย์หน้า": "next_week",
-        "this month": "this_month", "current month": "this_month", "เดือนนี้": "this_month", "เดือนปัจจุบัน": "this_month",
+        "this month": "this_month", "current month": "this_month", "monthly": "month_to_date", "รายเดือน": "month_to_date",
+        "เดือนนี้": "this_month", "เดือนปัจจุบัน": "this_month",
         "last month": "last_month", "previous month": "last_month", "เดือนก่อน": "last_month", "เดือนที่แล้ว": "last_month",
         "next month": "next_month", "เดือนหน้า": "next_month",
         "this quarter": "this_quarter", "current quarter": "this_quarter", "ไตรมาสนี้": "this_quarter",

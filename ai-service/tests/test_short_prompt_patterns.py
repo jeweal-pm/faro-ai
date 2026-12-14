@@ -206,7 +206,8 @@ class ShortPromptPatternTests(unittest.TestCase):
     def test_period_sales_overviews_route_before_jev_in_both_word_orders(self):
         source = {"id": "gis-1", "integration_key": "gis", "allowed_tools": ["get_sales_report"]}
         prompts = (
-            "today sales", "sales today", "today sale", "sales last month", "this year sales",
+            "today sales", "sales today", "today sale", "monthly sales", "sales monthly",
+            "ยอดขายรายเดือน", "sales last month", "this year sales",
             "sales in May", "sales May 2026", "sales พ.ย. 2026", "show all sales in May",
             "latest sales in May", "sales for 2026-12-01 to 2026-12-12", "sales last 10 days",
             "sales from May to June",
@@ -256,6 +257,8 @@ class ShortPromptPatternTests(unittest.TestCase):
             "sales today": (today, today),
             "today sale": (today, today),
             "sales yesterday": (yesterday, yesterday),
+            "monthly sales": (start_of_month, today),
+            "sales monthly": (start_of_month, today),
             "sales last month": (start_of_last_month, end_of_last_month),
             "this year sales": (today.replace(month=1, day=1), today),
         }
