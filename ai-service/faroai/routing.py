@@ -35,6 +35,7 @@ from .short_prompts import (
     parse_po_outstanding_supplier,
     parse_short_po_supplier_query,
     parse_short_product_price,
+    parse_po_period_prompt,
 )
 from .exchange_prompts import parse_exchange_prompt
 from .pos_menu_prompts import match_pos_menu_prompt
@@ -863,6 +864,13 @@ def choose_route(
                 "source_id": None, "tool": None, "candidate_id": None,
                 "decision_used": False,
             }
+        po_period = parse_po_period_prompt(message)
+        if po_period and po_period.get("ambiguous"):
+            return {
+                "intent": "period_clarification", "module": "Purchase Orders",
+                "source_id": None, "tool": None, "candidate_id": None,
+                "decision_used": False,
+            }
     menu_match = match_pos_menu_prompt(message)
     if menu_match and menu_match.get("period_conflict"):
         return {
@@ -1006,9 +1014,17 @@ def choose_route(
         if len(eligible) == 1:
             source = eligible[0]
             arguments: dict[str, Any] = {"limit": 20, "offset": 0}
-            supplier_query = parse_po_outstanding_supplier(message)
+            po_period = parse_po_period_prompt(message)
+            residual_message = str((po_period or {}).get("query_without_period") or message)
+            supplier_query = parse_po_outstanding_supplier(residual_message)
             if supplier_query:
                 arguments["supplier_query"] = supplier_query
+            if po_period and not po_period.get("ambiguous"):
+                arguments.update({
+                    "start_date": po_period["start_date"],
+                    "end_date": po_period["end_date"],
+                    "date_field": po_period["date_field"],
+                })
             return {
                 "intent": "live",
                 "source_id": str(source.get("id") or source.get("source_id")),
@@ -1021,6 +1037,70 @@ def choose_route(
             "intent": "po_outstanding_unavailable",
             "source_id": None,
             "tool": None,
+            "candidate_id": None,
+            "decision_used": False,
+        }
+
+    po_period = parse_po_period_prompt(message)
+    if po_period and not po_period.get("ambiguous"):
+        residual_message = str(po_period.get("query_without_period") or message).strip()
+        compact_po_list, compact_po_status = parse_compact_po_list_status(residual_message)
+        supplier_query = parse_short_po_supplier_query(residual_message)
+        if supplier_query:
+            status_match = re.match(
+                r"Show (pending approval|approved|completed|cancelled) purchase orders for ",
+                expand_short_po_prompt(residual_message) or "", re.I,
+            )
+            status_codes = {"pending approval": 2, "approved": 3, "completed": 1, "cancelled": 0}
+            eligible = [
+                source for source in sources
+                if source.get("integration_key", "gis") == "gis"
+                and {"search_suppliers", "search_purchase_orders"}.issubset(set(source.get("allowed_tools") or []))
+            ]
+            if len(eligible) == 1:
+                source = eligible[0]
+                return {
+                    "intent": "po_supplier_read",
+                    "source_id": str(source.get("id") or source.get("source_id")),
+                    "supplier_query": supplier_query,
+                    "supplier_status": status_codes.get(status_match.group(1).casefold()) if status_match else None,
+                    "supplier_period_filters": {
+                        "start_date": po_period["start_date"], "end_date": po_period["end_date"],
+                        "date_field": po_period["date_field"],
+                    },
+                    "candidate_id": None,
+                    "decision_used": False,
+                }
+            return {
+                "intent": "po_supplier_read_unavailable", "source_id": None, "tool": None,
+                "supplier_query": supplier_query, "candidate_id": None, "decision_used": False,
+            }
+        eligible = [
+            source for source in sources
+            if source.get("integration_key", "gis") == "gis"
+            and "search_purchase_orders" in (source.get("allowed_tools") or [])
+        ]
+        if len(eligible) != 1:
+            return {
+                "intent": "po_read_unavailable", "source_id": None, "tool": None,
+                "candidate_id": None, "decision_used": False,
+            }
+        source = eligible[0]
+        arguments: dict[str, Any] = {
+            "limit": 20, "offset": 0, "include_lines": True,
+            "start_date": po_period["start_date"], "end_date": po_period["end_date"],
+            "date_field": po_period["date_field"],
+        }
+        if compact_po_list and compact_po_status is not None:
+            arguments["status"] = compact_po_status
+        po_number_match = re.search(r"\bPO-[A-Z0-9]+(?:-[A-Z0-9]+)*\b", residual_message, re.I)
+        if po_number_match:
+            arguments["query"] = po_number_match.group(0)
+        return {
+            "intent": "live",
+            "source_id": str(source.get("id") or source.get("source_id")),
+            "tool": "search_purchase_orders",
+            "tool_arguments": arguments,
             "candidate_id": None,
             "decision_used": False,
         }

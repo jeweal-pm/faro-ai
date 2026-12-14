@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from faroai.sales_reports import detect_sales_report_type, is_sales_overview_prompt, sales_report_arguments
+from faroai.sales_reports import REPORT_TYPES, detect_sales_report_type, is_sales_overview_prompt, sales_report_arguments
 from faroai.routing import choose_route, is_product_discovery_query, normalize_compact_product_query
 from faroai.prompt_matching import (
     is_compact_catalog_probe,
@@ -25,6 +25,7 @@ from faroai.short_prompts import (
     parse_po_outstanding_supplier,
     parse_short_po_supplier_query,
     parse_short_product_price,
+    parse_po_period_prompt,
 )
 
 
@@ -141,6 +142,55 @@ class ShortPromptPatternTests(unittest.TestCase):
         self.assertEqual(parse_short_po_supplier_query("Born pending PO"), "born")
         self.assertIsNone(parse_short_po_supplier_query("po outstanding"))
 
+    def test_po_period_filters_support_both_orders_and_keep_date_field_semantics(self):
+        today = datetime.now(ZoneInfo("Asia/Bangkok")).date()
+        cases = {
+            "monthly PO": ("transaction_date", today.replace(day=1), today),
+            "PO yearly": ("transaction_date", today.replace(month=1, day=1), today),
+            "annual PO delivery": ("delivery_date", today.replace(month=1, day=1), today.replace(month=12, day=31)),
+            "PO created monthly": ("created_at", today.replace(day=1), today),
+        }
+        for prompt, (field, start, end) in cases.items():
+            with self.subTest(prompt=prompt):
+                parsed = parse_po_period_prompt(prompt)
+                self.assertFalse(parsed["ambiguous"])
+                self.assertEqual(parsed["date_field"], field)
+                self.assertEqual(parsed["start_date"], start.isoformat())
+                self.assertEqual(parsed["end_date"], end.isoformat())
+        self.assertTrue(parse_po_period_prompt("Born May PO")["ambiguous"])
+        self.assertIsNone(parse_po_period_prompt("PO"))
+
+    def test_po_period_prompts_route_to_the_date_filtered_gis_tools(self):
+        today = datetime.now(ZoneInfo("Asia/Bangkok")).date()
+        source = {
+            "id": "gis-1", "integration_key": "gis",
+            "allowed_tools": ["search_purchase_orders", "search_outstanding_purchase_orders", "search_suppliers"],
+        }
+        cases = {
+            "monthly PO": ("search_purchase_orders", "transaction_date", today.replace(day=1), today),
+            "PO yearly": ("search_purchase_orders", "transaction_date", today.replace(month=1, day=1), today),
+            "annual PO delivery": ("search_purchase_orders", "delivery_date", today.replace(month=1, day=1), today.replace(month=12, day=31)),
+            "yearly outstanding PO": ("search_outstanding_purchase_orders", "transaction_date",
+                                       today.replace(month=1, day=1), today),
+        }
+        for prompt, (tool, field, start, end) in cases.items():
+            with self.subTest(prompt=prompt):
+                route = choose_route("tenant", prompt, [source], [], "")
+                self.assertEqual(route["intent"], "live")
+                self.assertEqual(route["tool"], tool)
+                arguments = route["tool_arguments"]
+                self.assertEqual(arguments["date_field"], field)
+                self.assertEqual(arguments["start_date"], start.isoformat())
+                self.assertEqual(arguments["end_date"], end.isoformat())
+
+        supplier_route = choose_route("tenant", "monthly Born PO", [source], [], "")
+        self.assertEqual(supplier_route["intent"], "po_supplier_read")
+        self.assertEqual(supplier_route["supplier_query"], "born")
+        self.assertEqual(supplier_route["supplier_period_filters"]["date_field"], "transaction_date")
+
+        pending_route = choose_route("tenant", "yearly pending PO", [source], [], "")
+        self.assertEqual(pending_route["tool_arguments"]["status"], 2)
+
     def test_approval_and_ambiguous_outstanding_are_not_shortcut_routed(self):
         for prompt in ("cancel po", "receive po", "po out stand", "po outstanding"):
             with self.subTest(prompt=prompt):
@@ -206,8 +256,11 @@ class ShortPromptPatternTests(unittest.TestCase):
     def test_period_sales_overviews_route_before_jev_in_both_word_orders(self):
         source = {"id": "gis-1", "integration_key": "gis", "allowed_tools": ["get_sales_report"]}
         prompts = (
-            "today sales", "sales today", "today sale", "monthly sales", "sales monthly",
-            "ยอดขายรายเดือน", "sales last month", "this year sales",
+            "today sales", "sales today", "today sale", "daily sales", "sales daily",
+            "weekly sales", "sales weekly", "monthly sales", "sales monthly",
+            "quarterly sales", "sales quarterly", "yearly sales", "sales yearly",
+            "annual sales", "sales annually", "ยอดขายรายเดือน", "ยอดขายรายปี",
+            "sales last month", "this year sales",
             "sales in May", "sales May 2026", "sales พ.ย. 2026", "show all sales in May",
             "latest sales in May", "sales for 2026-12-01 to 2026-12-12", "sales last 10 days",
             "sales from May to June",
@@ -257,8 +310,16 @@ class ShortPromptPatternTests(unittest.TestCase):
             "sales today": (today, today),
             "today sale": (today, today),
             "sales yesterday": (yesterday, yesterday),
+            "daily sales": (today, today),
+            "weekly sales": (today - timedelta(days=today.weekday()), today),
             "monthly sales": (start_of_month, today),
             "sales monthly": (start_of_month, today),
+            "quarterly sales": (today.replace(month=((today.month - 1) // 3) * 3 + 1, day=1), today),
+            "sales quarterly": (today.replace(month=((today.month - 1) // 3) * 3 + 1, day=1), today),
+            "yearly sales": (today.replace(month=1, day=1), today),
+            "sales yearly": (today.replace(month=1, day=1), today),
+            "annual sales": (today.replace(month=1, day=1), today),
+            "sales annually": (today.replace(month=1, day=1), today),
             "sales last month": (start_of_last_month, end_of_last_month),
             "this year sales": (today.replace(month=1, day=1), today),
         }
@@ -283,6 +344,14 @@ class ShortPromptPatternTests(unittest.TestCase):
         )
         self.assertEqual((date_range["start_date"], date_range["end_date"]),
                          (f"{today.year}-01-01", f"{today.year}-01-10"))
+
+    def test_yearly_period_is_attached_to_every_sales_report_type(self):
+        today = datetime.now(ZoneInfo("Asia/Bangkok")).date()
+        for report_type in REPORT_TYPES:
+            with self.subTest(report_type=report_type):
+                arguments = sales_report_arguments("yearly sales", report_type)
+                self.assertEqual(arguments["start_date"], today.replace(month=1, day=1).isoformat())
+                self.assertEqual(arguments["end_date"], today.isoformat())
 
     def test_sales_report_shortcut_explains_missing_tool_instead_of_routing_to_chat(self):
         source = {"id": "gis-1", "integration_key": "gis", "allowed_tools": ["search_products"]}

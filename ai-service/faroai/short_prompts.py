@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import re
 
+from .periods import parse_period, remove_period_phrases, requires_period_clarification
+
 
 _WRITE_INTENT = re.compile(
     r"\b(?:approve|create|add|delete|remove|cancel|receive|activate|update|edit|submit|save)\b|"
@@ -124,6 +126,34 @@ def expand_short_po_prompt(message: str) -> str | None:
     detail = f" for {subject}" if subject and subject not in {"pending", "approved", "completed", "cancelled", "canceled"} else ""
     state = f" {status}" if status else ""
     return f"Show{state} purchase orders{detail}"
+
+
+def parse_po_period_prompt(message: str) -> dict[str, object] | None:
+    """Extract one bounded date filter from a PO prompt in either word order."""
+    text = " ".join(str(message or "").split())
+    if not re.search(r"\b(?:po|purchase\s+orders?)\b", text, re.I):
+        return None
+    residual = remove_period_phrases(text)
+    if requires_period_clarification(text):
+        return {"ambiguous": True, "query_without_period": residual}
+    lowered = text.casefold()
+    if re.search(r"\b(?:delivery|due|promised|pickup)\b", lowered):
+        date_field = "delivery_date"
+    elif re.search(r"\b(?:created|creation)\b", lowered):
+        date_field = "created_at"
+    else:
+        date_field = "transaction_date"
+    period = parse_period(text, future_facing=date_field == "delivery_date")
+    if not period:
+        return None
+    start_date, end_date = period.as_iso()
+    return {
+        "ambiguous": False,
+        "date_field": date_field,
+        "start_date": start_date,
+        "end_date": end_date,
+        "query_without_period": residual,
+    }
 
 
 def parse_short_po_supplier_query(message: str) -> str | None:

@@ -27,6 +27,26 @@ class ExchangePromptTests(unittest.TestCase):
         self.assertEqual(parse_exchange_prompt("exchange 12345", today=today)["filters"]["search"], "12345")
         self.assertEqual(parse_exchange_prompt("exchange items 12345", today=today)["filters"]["search"], "12345")
 
+    def test_cadence_periods_route_before_or_after_exchange(self):
+        today = date(2026, 11, 25)
+        expected = {
+            "daily": ("2026-11-25", "2026-11-25"),
+            "weekly": ("2026-11-23", "2026-11-25"),
+            "monthly": ("2026-11-01", "2026-11-25"),
+            "quarterly": ("2026-10-01", "2026-11-25"),
+            "yearly": ("2026-01-01", "2026-11-25"),
+            "annually": ("2026-01-01", "2026-11-25"),
+        }
+        for cadence, bounds in expected.items():
+            for prompt in (f"{cadence} exchange transactions", f"exchange transactions {cadence}"):
+                with self.subTest(prompt=prompt):
+                    result = parse_exchange_prompt(prompt, today=today)
+                    self.assertTrue(result["supported"])
+                    self.assertEqual(
+                        (result["filters"]["start_date"], result["filters"]["end_date"]),
+                        bounds,
+                    )
+
     def test_unsupported_exchange_filters_are_recognized_without_suggestion_fallback(self):
         for prompt, reason in (
             ("exchange by customer Ham", "field_filter"),

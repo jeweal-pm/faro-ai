@@ -37,6 +37,7 @@ _MODULE_WORDS = frozenset({
     "repair", "repairs", "wishlist", "wishlists", "customer", "customers", "purchase", "purchases",
     "quotation", "quotations", "quote", "quotes", "gift", "card", "cards", "appointment", "appointments",
     "booking", "bookings", "zone", "zones", "location", "locations", "store", "warehouse",
+    "po", "purchase order", "purchase orders",
     "ยอดขาย", "ขาย", "ใบเสร็จ", "รายการขาย", "งานสั่งทำ", "สั่งทำ", "แลกเปลี่ยน", "คืนเงิน", "คืนสินค้า",
     "จอง", "การจอง", "ซ่อม", "งานซ่อม", "ลูกค้า", "รายการที่ต้องการ", "สิ่งที่อยากได้", "รับสินค้า",
     "รับสต็อก", "ใบรับสินค้า", "ใบเสนอราคา", "บัตรของขวัญ", "นัดหมาย", "โซน", "พื้นที่",
@@ -68,7 +69,7 @@ _MONTH_RANGE_RE = re.compile(
 _PERIOD_RE = re.compile(
     rf"(?<![A-Za-z0-9])(?:"
     rf"(?:from\s+|between\s+)?(?:{_MONTH_PATTERN})(?:\s+20\d{{2}})?\s+(?:to|through|until|and|[–—])\s+(?:{_MONTH_PATTERN})(?:\s+20\d{{2}})?|"
-    rf"monthly|รายเดือน|"
+    rf"daily|weekly|monthly|quarterly|yearly|annual(?:ly)?|รายวัน|รายสัปดาห์|รายเดือน|รายไตรมาส|รายปี|"
     rf"today|yesterday|tomorrow|this\s+day|"
     rf"(?:this|current|last|previous|next)\s+(?:calendar\s+)?(?:week|month|quarter|year)|"
     rf"(?:week|month|quarter|year)\s+to\s+date|wtd|mtd|qtd|ytd|"
@@ -294,6 +295,29 @@ def _parse_single_phrase(phrase: str, today: date, *, future_facing: bool) -> Da
             return None
         return DatePeriod(value, value, phrase, "exact_day")
 
+    cadence_aliases = {
+        "daily": "daily", "รายวัน": "daily",
+        "weekly": "weekly", "รายสัปดาห์": "weekly",
+        "monthly": "monthly", "รายเดือน": "monthly",
+        "quarterly": "quarterly", "รายไตรมาส": "quarterly",
+        "yearly": "yearly", "annual": "yearly", "annually": "yearly", "รายปี": "yearly",
+    }
+    cadence = cadence_aliases.get(text)
+    if cadence == "daily":
+        return DatePeriod(today, today, phrase, "relative_day")
+    if cadence:
+        # For historical activity, an unqualified cadence means the current
+        # period to date. For future-facing fields (appointments, due dates,
+        # deliveries, and expiry dates), include the full current calendar
+        # period so upcoming records are not cut off at today.
+        cadence_kinds = {
+            "weekly": "this week" if future_facing else "week to date",
+            "monthly": "this month" if future_facing else "month to date",
+            "quarterly": "this quarter" if future_facing else "quarter to date",
+            "yearly": "this year" if future_facing else "year to date",
+        }
+        text = cadence_kinds[cadence]
+
     day_aliases = {
         "today": 0, "this day": 0, "วันนี้": 0,
         "yesterday": -1, "เมื่อวาน": -1,
@@ -364,7 +388,7 @@ def _parse_single_phrase(phrase: str, today: date, *, future_facing: bool) -> Da
         "this week": "this_week", "current week": "this_week", "สัปดาห์นี้": "this_week", "อาทิตย์นี้": "this_week",
         "last week": "last_week", "previous week": "last_week", "สัปดาห์ก่อน": "last_week", "อาทิตย์ก่อน": "last_week",
         "next week": "next_week", "สัปดาห์หน้า": "next_week", "อาทิตย์หน้า": "next_week",
-        "this month": "this_month", "current month": "this_month", "monthly": "month_to_date", "รายเดือน": "month_to_date",
+        "this month": "this_month", "current month": "this_month",
         "เดือนนี้": "this_month", "เดือนปัจจุบัน": "this_month",
         "last month": "last_month", "previous month": "last_month", "เดือนก่อน": "last_month", "เดือนที่แล้ว": "last_month",
         "next month": "next_month", "เดือนหน้า": "next_month",

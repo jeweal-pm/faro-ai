@@ -5031,6 +5031,13 @@ def chat(request: ChatRequest) -> dict[str, Any]:
         }
         if route.get("supplier_status"):
             search_arguments["status"] = route["supplier_status"]
+        supplier_period_filters = route.get("supplier_period_filters")
+        if isinstance(supplier_period_filters, dict):
+            search_arguments.update({
+                key: supplier_period_filters[key]
+                for key in ("start_date", "end_date", "date_field")
+                if isinstance(supplier_period_filters.get(key), str)
+            })
         po_lookup = call_approved_mcp_tool(
             tenant_id, source or {}, "search_purchase_orders", search_arguments, PROCUREMENT_TOOL_NAMES,
         ) if source else {"success": False}
