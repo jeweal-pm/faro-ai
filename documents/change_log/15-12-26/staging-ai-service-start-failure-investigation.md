@@ -11,5 +11,7 @@
 - Extended the diagnostic-only workflow to report only a Python exception class and an `app.py:line:function` frame. It does not print exception messages or raw logs. YAML parsing, `git diff --check`, and a synthetic sanitized-extraction check passed.
 - The enhanced diagnostic identified `ImportError` at `mobile_prompt_resolution.py:16:<module>`. Source inspection found `is_compact_catalog_probe` imported from `.routing`, although the function is defined in `.prompt_matching`; this is the confirmed startup failure.
 - Corrected the import to source `is_compact_catalog_probe` from `.prompt_matching`; other routing imports remain unchanged.
-- Next: validate the changed module, deploy a new immutable commit, then verify staging readiness. No raw exception message or log was emitted.
-- This iteration is authorized by the user and is in progress; the corrected code has not yet been deployed.
+- Deployment workflow run `49518422314` published and deployed commit `a10b68b06ab1132542f6f18ba9a8ded4e7c39dfe` successfully. The deployment script reached `/health/ready` before marking the release ready.
+- Follow-up diagnostic run `49519563854`: AI service `running`, exit 0, 0 restarts, `healthy`; API `running` and `healthy`; PostgreSQL and Redis healthy; PostgreSQL, Redis, and Qdrant dependency probes all passed; no startup exception/frame found.
+- No environment variable was added or changed. Current presence/length checks for existing runtime secrets passed; no raw secret values or exception messages were printed.
+- Status: resolved and staging is healthy. No further deploy is needed for this incident.
