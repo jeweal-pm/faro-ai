@@ -7,7 +7,10 @@ const deploymentId = process.env.NEXT_DEPLOYMENT_ID || Date.now().toString(36);
 const nextConfig: NextConfig = {
   output: 'standalone',
   deploymentId,
-  experimental: { serverActions: { bodySizeLimit: '3mb' } },
+  experimental: {
+    agentUpgrade: 'security',
+    serverActions: { bodySizeLimit: '3mb' },
+  },
   allowedDevOrigins: ['127.0.0.1'],
   async rewrites() {
     return [

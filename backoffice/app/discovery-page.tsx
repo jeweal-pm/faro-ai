@@ -246,6 +246,8 @@ export default function DiscoveryPage({ trainingOptions = { local: false, shared
   const [loginPassword, setLoginPassword] = useState('');
   const [loginError, setLoginError] = useState('');
   const [query, setQuery] = useState('');
+  const [promptSuggestions, setPromptSuggestions] = useState<Array<{ id: string; module: string; prompt: string }>>([]);
+  const [promptSuggestionBusy, setPromptSuggestionBusy] = useState<string | null>(null);
   const [debugPromptMode, setDebugPromptMode] = useState(false);
   const [debugPromptPanelOpen, setDebugPromptPanelOpen] = useState(false);
   const [debugPromptFilter, setDebugPromptFilter] = useState('');
@@ -284,6 +286,7 @@ export default function DiscoveryPage({ trainingOptions = { local: false, shared
   const [documentPrompt, setDocumentPrompt] = useState('');
   const [drawerOptions, setDrawerOptions] = useState({ metal: 'White gold', gemstone: 'Diamond', size: '52' });
   const inputRef = useRef<HTMLInputElement>(null);
+  const searchButtonRef = useRef<HTMLButtonElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const documentInputRef = useRef<HTMLInputElement>(null);
   const generatedFacetPromptRef = useRef('');
@@ -330,6 +333,46 @@ export default function DiscoveryPage({ trainingOptions = { local: false, shared
     finally { setSessionLoading(false); }
   }
   useEffect(() => { void loadTenantSession(); }, []);
+
+  useEffect(() => {
+    const searchText = query.trim();
+    if (!tenantSession || searchText.length < 2 || documentFile || documentJob) {
+      setPromptSuggestions([]);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void fetch(`/api/tenant/prompt-suggestions?q=${encodeURIComponent(searchText)}`, {
+        credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
+      }).then(async (response) => {
+        const body = await response.json();
+        if (controller.signal.aborted) return;
+        if (!response.ok || body?.success !== true || !Array.isArray(body?.data?.items)) {
+          setPromptSuggestions([]);
+          return;
+        }
+        setPromptSuggestions(body.data.items.filter((item: unknown): item is { id: string; module: string; prompt: string } =>
+          typeof item === 'object' && item !== null && typeof (item as { id?: unknown }).id === 'string'
+          && typeof (item as { module?: unknown }).module === 'string' && typeof (item as { prompt?: unknown }).prompt === 'string'));
+      }).catch(() => { if (!controller.signal.aborted) setPromptSuggestions([]); });
+    }, 220);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [query, tenantSession, documentFile, documentJob]);
+
+  async function dismissPromptSuggestion(id: string) {
+    if (!tenantSession || promptSuggestionBusy) return;
+    setPromptSuggestionBusy(id);
+    try {
+      const csrfNames = ['__Host-faroai_tenant_csrf=', 'faroai_tenant_csrf='];
+      const csrf = document.cookie.split('; ').find((part) => csrfNames.some((name) => part.startsWith(name)))?.split('=').slice(1).join('=');
+      const response = await fetch(`/api/tenant/prompt-suggestions/${encodeURIComponent(id)}`, {
+        method: 'DELETE', credentials: 'same-origin', cache: 'no-store',
+        headers: { ...(csrf ? { 'x-csrf-token': decodeURIComponent(csrf) } : {}) },
+      });
+      if (response.ok) setPromptSuggestions((items) => items.filter((item) => item.id !== id));
+    } catch { /* Keep the suggestion visible when the tenant setting cannot be saved. */ }
+    finally { setPromptSuggestionBusy(null); }
+  }
 
   useEffect(() => {
     if (!documentJob?.id || !DOCUMENT_ACTIVE.has(documentJob.status)) return;
@@ -819,10 +862,21 @@ export default function DiscoveryPage({ trainingOptions = { local: false, shared
             <Paperclip size={19} />
           </button>
           <button className={`shopping-search-icon ${listening ? 'is-listening' : ''}`} type="button" onClick={startVoice} aria-label="Start voice search" title="Start voice search"><Mic size={20} /></button>
-          <button className="shopping-submit" type="submit" aria-label={documentFile ? 'Send document' : 'Search'} title={documentFile ? 'Send document' : 'Search'} disabled={pending || documentBusy || documentPolicyBusy || (Boolean(documentFile) && !documentRetention) || (!query.trim() && !documentFile)}>
+          <button ref={searchButtonRef} className="shopping-submit" type="submit" aria-label={documentFile ? 'Send document' : 'Search'} title={documentFile ? 'Send document' : 'Search'} disabled={pending || documentBusy || documentPolicyBusy || (Boolean(documentFile) && !documentRetention) || (!query.trim() && !documentFile)}>
             {pending || documentBusy ? <LoaderCircle size={19} className="spin" /> : <ArrowRight size={21} />}
           </button>
         </form>
+        {promptSuggestions.length > 0 && !pending && !documentFile && <section className="prompt-suggestions" aria-label="Related prompts">
+          <p>Related prompts</p>
+          <div>{promptSuggestions.map((item) => <div className="prompt-suggestion-item" key={item.id}>
+            <button className="prompt-suggestion-fill" type="button" onClick={() => { setQuery(item.prompt); inputRef.current?.focus(); }} title={`Fill prompt · ${item.module.replaceAll('_', ' ')}`}>
+              <span>{item.prompt}</span><small>{item.module.replaceAll('_', ' ')}</small>
+            </button>
+            <button className="prompt-suggestion-dismiss" type="button" aria-label={`Hide ${item.prompt} for this tenant`} title="Hide this suggestion for this tenant" disabled={promptSuggestionBusy === item.id} onClick={() => void dismissPromptSuggestion(item.id)}>
+              {promptSuggestionBusy === item.id ? <LoaderCircle size={14} className="spin" /> : <X size={14} />}
+            </button>
+          </div>)}</div>
+        </section>}
         {documentFile && <div className="document-attachment-chip" role="status"><Paperclip size={15} /><span>{documentFile.name}</span><small>{(documentFile.size / 1048576).toFixed(1)} MiB</small><button type="button" aria-label="Remove attached document" onClick={() => { setDocumentFile(null); setDocumentRetention(null); setDocumentError(''); setConsented(false); if (documentInputRef.current) documentInputRef.current.value = ''; }}><X size={15} /></button></div>}
         {documentFile && documentRetention && <p className="document-attachment-note">{isDocumentPoCreationRequest(query)
           ? `Send for local OCR and PO review · Extracted text may be sent to your configured AI model · File kept up to ${documentRetention.source_hours} hours · Review data up to ${documentRetention.review_days} days`
@@ -881,7 +935,7 @@ export default function DiscoveryPage({ trainingOptions = { local: false, shared
 
         {!birthdayLookupDraft && !documentJob && !productPrompt && !answer && <>
         <div className="shopping-consent">
-          <label><input type="checkbox" checked={consented} onChange={(event) => { setConsented(event.target.checked); if (event.target.checked) { setError(''); setDocumentError(''); } }} /><span>{documentFile && isDocumentPoCreationRequest(query)
+          <label><input type="checkbox" checked={consented} onChange={(event) => { const checked = event.target.checked; setConsented(checked); if (checked) { setError(''); setDocumentError(''); requestAnimationFrame(() => searchButtonRef.current?.focus()); } }} /><span>{documentFile && isDocumentPoCreationRequest(query)
             ? 'I agree to let FaroAI send this document’s extracted OCR text to my configured AI model to prepare a PO preview.'
             : 'I agree to let FaroAI process my question to provide a response.'}</span></label>
           <span>{documentFile && isDocumentPoCreationRequest(query)
@@ -889,7 +943,7 @@ export default function DiscoveryPage({ trainingOptions = { local: false, shared
             : 'AI improvement is optional and off unless you opt in below.'}</span>
         </div>
           {!documentFile && <div className="shopping-consent shopping-learning-consent">
-          <label><input type="checkbox" checked={knowledgeImprovementConsented} onChange={(event) => setKnowledgeImprovementConsented(event.target.checked)} /><span>Allow this scrubbed question and AI answer to be reviewed as knowledge for this tenant's search.</span></label>
+          <label><input type="checkbox" checked={knowledgeImprovementConsented} onChange={(event) => { const checked = event.target.checked; setKnowledgeImprovementConsented(checked); if (checked) requestAnimationFrame(() => searchButtonRef.current?.focus()); }} /><span>Allow this scrubbed question and AI answer to be reviewed as knowledge for this tenant's search.</span></label>
         </div>}
         {!documentFile && (trainingOptions.local || trainingOptions.shared) && <div className="shopping-consent shopping-learning-consent">
           {trainingOptions.local && <label><input type="checkbox" checked={trainingLocalConsented} onChange={(event) => setTrainingLocalConsented(event.target.checked)} /><span>Allow this scrubbed question and AI answer to be reviewed for improving this organization's local model. It will not be shared with other tenants.</span></label>}

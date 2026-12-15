@@ -9,6 +9,8 @@ import { Pool } from 'pg';
 import { Redis } from 'ioredis';
 import { z } from 'zod';
 import { artifactLayoutSchema } from './artifact-security.js';
+import { PROMPT_MAPPING_TARGET_GUIDES } from './prompt-mapping-guides.js';
+import { PROMPT_ALIAS_SLOT_GUIDES, matchPromptAliasTemplate, normalizePromptAliasTemplate, promptAliasParametersForSlots, promptAliasSlotsForTarget, promptAliasTargetError } from './prompt-alias-templates.js';
 import { allowedProviderForDeployment, decryptProviderSecret, encryptProviderSecret, hashToken, maskSecretHint, parseEncryptionKey, safeEqual, validateMcpEndpoint, validateProviderEndpoint, } from './admin-security.js';
 const bool = (fallback) => z.enum(['true', 'false']).default(fallback).transform((value) => value === 'true');
 const env = z.object({
@@ -283,6 +285,126 @@ const tenantMcpAccountSchema = z.object({
 const tenantMcpAccountPatchSchema = z.object({ status: z.enum(['active', 'disabled']) }).strict();
 const mcpNewToolPolicySchema = z.object({ policy: z.enum(['all_discovered', 'none_selected']) }).strict();
 const rootDebugTenantSchema = z.object({ tenant_id: z.string().uuid() }).strict();
+const PROMPT_MODULES = [
+    'products', 'purchase_orders', 'sales', 'pos', 'custom_orders', 'exchange', 'refunds',
+    'reservations', 'inventory_receiving', 'repairs', 'wishlists', 'customers', 'quotations',
+    'gift_cards', 'appointments', 'location_zones', 'inventory', 'knowledge',
+] as const;
+const promptModuleSchema = z.enum(PROMPT_MODULES);
+const promptMappingSchema = z.object({
+    source_phrase: z.string().trim().min(2).max(120),
+    module_key: promptModuleSchema,
+    target_type: z.enum(['prompt', 'mcp_tool', 'base_skill']),
+    target_ref: z.string().trim().max(120).default(''),
+    target_prompt: z.string().trim().min(1).max(300),
+    parameters: z.record(z.string(), z.unknown()).default({}),
+}).strict();
+const promptModuleTools: Record<string, string[]> = {
+    products: ['search_products'],
+    purchase_orders: ['search_purchase_orders', 'search_outstanding_purchase_orders', 'get_purchase_order'],
+    sales: ['get_sales_report'],
+    pos: ['search_pos_transactions', 'get_pos_transaction'],
+    custom_orders: ['search_custom_orders', 'get_custom_order'],
+    exchange: ['search_exchange_transactions', 'get_exchange'],
+    refunds: ['search_refunds', 'get_refund'],
+    reservations: ['search_reservations', 'get_reservation'],
+    inventory_receiving: ['search_receipts', 'get_inventory_receipt'],
+    repairs: ['search_repair_orders', 'get_repair_order'],
+    wishlists: ['search_wishlists', 'get_customer_wishlist'],
+    customers: ['search_customers', 'search_customer_transactions'],
+    quotations: ['search_quotations', 'get_quotation'],
+    gift_cards: ['search_gift_cards', 'get_gift_card'],
+    appointments: ['search_appointments', 'get_appointment'],
+    location_zones: ['search_location_zones'],
+    inventory: ['get_inventory_stock'],
+};
+const promptModuleSkills: Record<string, string[]> = {
+    products: ['base.jewelry-search'],
+    knowledge: ['base.knowledge-answer'],
+};
+const promptCanonicalTools: Record<string, string> = {
+    'products:Find rings': 'search_products', 'products:Find diamond rings': 'search_products', 'products:Find gold jewelry': 'search_products',
+    'purchase_orders:Purchase orders': 'search_purchase_orders', 'purchase_orders:PO outstanding': 'search_outstanding_purchase_orders',
+    'purchase_orders:Pending PO': 'search_purchase_orders', 'purchase_orders:Approved PO': 'search_purchase_orders', 'purchase_orders:Completed PO': 'search_purchase_orders',
+    'sales:Sales overview': 'get_sales_report', 'sales:Sales by Location': 'get_sales_report', 'sales:Sales by SKU': 'get_sales_report',
+    'sales:Sales by Metal': 'get_sales_report', 'sales:Sales by Metal & Stone': 'get_sales_report', 'sales:Sales by Stone': 'get_sales_report',
+    'sales:Sales by Size': 'get_sales_report', 'sales:Sales by Collection': 'get_sales_report', 'sales:Sales by Style': 'get_sales_report',
+    'sales:Sales by Salesperson': 'get_sales_report', 'sales:Sales by Item': 'get_sales_report', 'sales:Sales by Stock Aging': 'get_sales_report',
+    'pos:POS transactions': 'search_pos_transactions', 'custom_orders:Custom orders': 'search_custom_orders',
+    'exchange:Exchange transactions': 'search_exchange_transactions', 'refunds:Refunds': 'search_refunds',
+    'reservations:Reservations': 'search_reservations', 'inventory_receiving:Inventory receipts': 'search_receipts',
+    'repairs:Repair orders': 'search_repair_orders', 'wishlists:Wishlists': 'search_wishlists',
+    'customers:Customer birthdays this month': 'search_customers', 'customers:Customer transaction history': 'search_customer_transactions',
+    'quotations:Quotations': 'search_quotations', 'gift_cards:Gift cards': 'search_gift_cards',
+    'appointments:Appointments': 'search_appointments', 'location_zones:Location zones': 'search_location_zones',
+    'inventory:Inventory stock': 'get_inventory_stock',
+};
+const promptCanonicalSkills: Record<string, string> = {
+    'products:Find rings': 'base.jewelry-search', 'products:Find diamond rings': 'base.jewelry-search',
+    'products:Find gold jewelry': 'base.jewelry-search', 'knowledge:Search approved knowledge': 'base.knowledge-answer',
+};
+function normalizePromptText(value: string): string {
+    return value.normalize('NFKD').replace(/\p{M}/gu, '').toLocaleLowerCase('en').replace(/[^\p{L}\p{N}]+/gu, ' ').trim().replace(/\s+/g, ' ');
+}
+function promptMatchScore(query: string, candidate: string): number {
+    const q = normalizePromptText(query);
+    const c = normalizePromptText(candidate.replace(/\{[a-z_]+\}/gi, ' '));
+    if (!q || !c) return 0;
+    if (q === c) return 100;
+    if (c.startsWith(q) || q.startsWith(c)) return 90;
+    const qTokens = q.split(' ');
+    const cTokens = c.split(' ');
+    if (qTokens.length > 1 && c.includes(q)) return 82;
+    const overlap = qTokens.filter((token) => cTokens.some((other) => other === token || (token.length >= 3 && (other.startsWith(token) || token.startsWith(other))))).length;
+    return overlap / qTokens.length >= 0.75 ? 50 + 10 * overlap / qTokens.length : 0;
+}
+function promptMappingTargetValid(data: z.infer<typeof promptMappingSchema>): boolean {
+    if (data.target_type === 'prompt') return data.target_ref === '' && Object.keys(data.parameters).length === 0;
+    if (data.target_type === 'mcp_tool') return (promptModuleTools[data.module_key] ?? []).includes(data.target_ref)
+        && promptCanonicalTools[`${data.module_key}:${data.target_prompt}`] === data.target_ref;
+    return (promptModuleSkills[data.module_key] ?? []).includes(data.target_ref)
+        && promptCanonicalSkills[`${data.module_key}:${data.target_prompt}`] === data.target_ref
+        && (data.target_ref === 'base.jewelry-search'
+            ? Object.keys(data.parameters).every((key) => ['product_type','metal','metal_color','metal_karat','stone_type','stone_shape','price_min','price_max','price_currency','selected_facets'].includes(key))
+            : Object.keys(data.parameters).length === 0);
+}
+function promptMappingEffectiveTargetRef(data: z.infer<typeof promptMappingSchema>): string {
+    if (data.target_type !== 'prompt') return data.target_ref;
+    const key = `${data.module_key}:${data.target_prompt}`;
+    return promptCanonicalTools[key] ?? promptCanonicalSkills[key] ?? '';
+}
+function mergePromptMappingParameters(base: Record<string, unknown>, overrides: Record<string, unknown>): Record<string, unknown> {
+    const result = { ...base };
+    for (const [key, value] of Object.entries(overrides)) {
+        const previous = result[key];
+        if (previous && value && !Array.isArray(previous) && !Array.isArray(value)
+            && typeof previous === 'object' && typeof value === 'object') {
+            result[key] = mergePromptMappingParameters(previous as Record<string, unknown>, value as Record<string, unknown>);
+        } else {
+            result[key] = value;
+        }
+    }
+    return result;
+}
+function promptParametersValid(value: Record<string, unknown>, targetType: 'prompt' | 'mcp_tool' | 'base_skill', targetRef: string): boolean {
+    if (Object.keys(value).length > 20) return false;
+    try {
+        if (Buffer.byteLength(JSON.stringify(value), 'utf8') > 4000) return false;
+        if (targetType !== 'base_skill') return true;
+        if (targetRef !== 'base.jewelry-search') return Object.keys(value).length === 0;
+        const stringFields = new Set(['product_type','metal','metal_color','metal_karat','stone_type','stone_shape','price_currency']);
+        const numericFields = new Set(['price_min','price_max']);
+        const validFacets = new Set(['Who is it for?','Occasion','Jewelry Type','Metal','Gemstone','Style','Budget','Theme','Color','Size','Wear/Lifestyle','Avoid']);
+        return Object.entries(value).every(([key, item]) => {
+            if (stringFields.has(key)) return typeof item === 'string' && item.length <= 120;
+            if (numericFields.has(key)) return typeof item === 'number' && Number.isFinite(item) && item >= 0 && item <= 1_000_000_000;
+            if (key === 'selected_facets') return typeof item === 'object' && item !== null && !Array.isArray(item)
+                && Object.entries(item as Record<string, unknown>).length <= 12
+                && Object.entries(item as Record<string, unknown>).every(([facet, value]) => validFacets.has(facet) && typeof value === 'string' && value.length <= 100);
+            return false;
+        });
+    } catch { return false; }
+}
 const learningSettingsSchema = z.object({
     local_training_authorized: z.boolean().default(false),
     local_authorization_reference: z.string().trim().max(300).optional().nullable(),
@@ -585,6 +707,148 @@ adminRoutes.post('/auth/logout', requireAdmin, async (c) => {
     return c.json({ success: true, data: { logged_out: true }, correlation_id: c.get('correlationId') });
 });
 adminRoutes.use('*', requireAdmin);
+async function listVisiblePromptSuggestions(tenantId: string) {
+    return (await pool.query(`SELECT c.id,c.module_key,c.prompt,c.match_terms
+      FROM prompt_suggestion_catalog c
+      LEFT JOIN tenant_prompt_suggestion_dismissals d ON d.suggestion_id=c.id AND d.tenant_id=$1
+      WHERE c.active=true AND d.suggestion_id IS NULL
+      ORDER BY c.module_key,c.prompt`, [tenantId])).rows;
+}
+async function promptSuggestionsForQuery(tenantId: string, rawQuery: string) {
+    const normalized = normalizePromptText(rawQuery).slice(0, 100);
+    if (normalized.length < 2) return [];
+    const ignoredPeriodWords = new Set(['today','yesterday','tomorrow','this','last','previous','next','current','month','week','year','quarter','date','from','to','between','and','in','on','for','the','of','q1','q2','q3','q4','january','february','march','april','may','june','july','august','september','october','november','december']);
+    const searchQuery = normalized.split(' ').filter((token) => !ignoredPeriodWords.has(token) && !/^20\d{2}$/.test(token)).join(' ');
+    if (!searchQuery) return [];
+    const [visible, mappings] = await Promise.all([
+        listVisiblePromptSuggestions(tenantId),
+        pool.query(`SELECT module_key,source_phrase,target_prompt FROM prompt_mappings WHERE active=true`),
+    ]);
+    const moduleScores = new Map<string, number>();
+    for (const item of visible) {
+        const phrases = [item.prompt, ...(Array.isArray(item.match_terms) ? item.match_terms : [])];
+        const score = Math.max(...phrases.map((phrase) => promptMatchScore(searchQuery, String(phrase))));
+        if (score) moduleScores.set(item.module_key, Math.max(moduleScores.get(item.module_key) ?? 0, score));
+    }
+    for (const mapping of mappings.rows) {
+        const score = Math.max(promptMatchScore(searchQuery, mapping.source_phrase), promptMatchScore(searchQuery, mapping.target_prompt));
+        if (score) moduleScores.set(mapping.module_key, Math.max(moduleScores.get(mapping.module_key) ?? 0, score));
+    }
+    const rankedModules = [...moduleScores.entries()].sort((a, b) => b[1] - a[1]);
+    if (!rankedModules.length || (rankedModules[1] && rankedModules[0][1] === rankedModules[1][1])) return [];
+    const selectedModule = rankedModules[0][0];
+    return visible.filter((item) => item.module_key === selectedModule)
+        .map((item) => ({ ...item, score: Math.max(promptMatchScore(searchQuery, item.prompt), ...(Array.isArray(item.match_terms) ? item.match_terms.map((term) => promptMatchScore(searchQuery, String(term))) : [0])) }))
+        .sort((a, b) => b.score - a.score || a.prompt.localeCompare(b.prompt))
+        .slice(0, 8)
+        .map(({ id, module_key, prompt }) => ({ id, module: module_key, prompt }));
+}
+async function dismissPromptSuggestion(tenantId: string, suggestionId: string, email: string) {
+    await pool.query(`INSERT INTO tenant_prompt_suggestion_dismissals(tenant_id,suggestion_id,dismissed_by_email)
+      SELECT $1,c.id,$3 FROM prompt_suggestion_catalog c WHERE c.id=$2 AND c.active=true
+      ON CONFLICT (tenant_id,suggestion_id) DO NOTHING`, [tenantId, suggestionId, email]);
+}
+adminRoutes.get('/tenants/:tenantId/prompt-suggestions', async (c) => {
+    const tenantId = c.req.param('tenantId');
+    if (!z.string().uuid().safeParse(tenantId).success) return fail(c, 400, 'invalid_request', 'The tenant identifier is invalid.');
+    const tenant = await pool.query('SELECT id FROM tenants WHERE id=$1', [tenantId]);
+    if (!tenant.rowCount) return fail(c, 404, 'not_found', 'The tenant was not found.');
+    const items = (await pool.query(`SELECT c.id,c.prompt,c.module_key AS module
+      FROM prompt_suggestion_catalog c LEFT JOIN tenant_prompt_suggestion_dismissals d
+        ON d.suggestion_id=c.id AND d.tenant_id=$1
+      WHERE c.active=true AND d.suggestion_id IS NULL ORDER BY c.module_key,c.prompt`, [tenantId])).rows;
+    return c.json({ success: true, data: { items }, correlation_id: c.get('correlationId') });
+});
+adminRoutes.delete('/tenants/:tenantId/prompt-suggestions/:suggestionId', async (c) => {
+    const tenantId = c.req.param('tenantId');
+    const suggestionId = c.req.param('suggestionId');
+    if (!z.string().uuid().safeParse(tenantId).success || !z.string().uuid().safeParse(suggestionId).success)
+        return fail(c, 400, 'invalid_request', 'The tenant or suggestion identifier is invalid.');
+    const tenant = await pool.query('SELECT id FROM tenants WHERE id=$1', [tenantId]);
+    if (!tenant.rowCount) return fail(c, 404, 'not_found', 'The tenant was not found.');
+    const suggestion = await pool.query('SELECT id FROM prompt_suggestion_catalog WHERE id=$1 AND active=true', [suggestionId]);
+    if (!suggestion.rowCount) return fail(c, 404, 'not_found', 'The suggestion was not found.');
+    await dismissPromptSuggestion(tenantId, suggestionId, c.get('platformAdmin').email);
+    await pool.query(`INSERT INTO audit_events(tenant_id,correlation_id,actor_email,actor_kind,action,resource_type,resource_id,metadata)
+      VALUES($1,$2,$3,'platform_admin','prompt_suggestion.dismissed','prompt_suggestion',$4,'{}')`,
+    [tenantId, c.get('correlationId'), c.get('platformAdmin').email, suggestionId]);
+    return c.json({ success: true, data: { dismissed: true }, correlation_id: c.get('correlationId') });
+});
+adminRoutes.get('/prompt-mappings', async (c) => {
+    const [result, promptRows] = await Promise.all([
+        pool.query(`SELECT id,source_phrase,module_key,target_type,target_ref,target_prompt,parameters,active,created_by_email,updated_by_email,created_at,updated_at
+          FROM prompt_mappings ORDER BY module_key,source_phrase`),
+        pool.query('SELECT module_key,prompt FROM prompt_suggestion_catalog WHERE active=true ORDER BY module_key,prompt'),
+    ]);
+    const prompts = Object.fromEntries(PROMPT_MODULES.map((module) => [module, promptRows.rows.filter((row) => row.module_key === module).map((row) => row.prompt)]));
+    const aliasTargetRefs = new Set([...Object.values(promptModuleTools).flat(), ...Object.values(promptModuleSkills).flat()]);
+    const aliasSlots = Object.fromEntries([...aliasTargetRefs].map((targetRef) => [targetRef,
+        PROMPT_ALIAS_SLOT_GUIDES.filter((slot) => promptAliasSlotsForTarget(targetRef).includes(slot.name))]));
+    return c.json({ success: true, data: { items: result.rows, modules: PROMPT_MODULES,
+        prompts, targets: { mcp_tools: promptModuleTools, base_skills: promptModuleSkills,
+            prompt_tools: promptCanonicalTools, prompt_skills: promptCanonicalSkills,
+            guides: PROMPT_MAPPING_TARGET_GUIDES, alias_slots: aliasSlots } }, correlation_id: c.get('correlationId') });
+});
+adminRoutes.post('/prompt-mappings', async (c) => {
+    const parsed = promptMappingSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success || !promptMappingTargetValid(parsed.data) || !promptParametersValid(parsed.data.parameters, parsed.data.target_type, parsed.data.target_ref))
+        return fail(c, 400, 'invalid_request', 'The mapping target must be a supported read-only prompt, MCP tool, or Base Skill.');
+    const aliasError = promptAliasTargetError(parsed.data.source_phrase, promptMappingEffectiveTargetRef(parsed.data));
+    if (aliasError) return fail(c, 400, 'invalid_request', aliasError);
+    const source = normalizePromptAliasTemplate(parsed.data.source_phrase);
+    if (source.length < 2) return fail(c, 400, 'invalid_request', 'The source phrase is too short.');
+    const target = await pool.query('SELECT id FROM prompt_suggestion_catalog WHERE module_key=$1 AND lower(prompt)=lower($2) AND active=true', [parsed.data.module_key, parsed.data.target_prompt]);
+    if (!target.rowCount) return fail(c, 400, 'invalid_request', 'Choose a canonical prompt from the same module.');
+    try {
+        const result = await pool.query(`INSERT INTO prompt_mappings(source_phrase,normalized_source_phrase,module_key,target_type,target_ref,target_prompt,parameters,created_by_email,updated_by_email)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$8)
+          RETURNING id,source_phrase,module_key,target_type,target_ref,target_prompt,parameters,active,created_by_email,updated_by_email,created_at,updated_at`,
+        [parsed.data.source_phrase, source, parsed.data.module_key, parsed.data.target_type, parsed.data.target_ref, parsed.data.target_prompt,
+            JSON.stringify(parsed.data.parameters), c.get('platformAdmin').email]);
+        await pool.query(`INSERT INTO audit_events(tenant_id,correlation_id,actor_email,actor_kind,action,resource_type,resource_id,metadata)
+          VALUES(NULL,$1,$2,'platform_admin','prompt_mapping.created','prompt_mapping',$3,$4)`,
+        [c.get('correlationId'), c.get('platformAdmin').email, result.rows[0].id, JSON.stringify({ module: parsed.data.module_key, target_type: parsed.data.target_type, target_ref: parsed.data.target_ref })]);
+        return c.json({ success: true, data: result.rows[0], correlation_id: c.get('correlationId') }, 201);
+    } catch (error) {
+        if ((error as { code?: string })?.code === '23505') return fail(c, 409, 'conflict', 'That source phrase is already mapped.');
+        throw error;
+    }
+});
+adminRoutes.put('/prompt-mappings/:mappingId', async (c) => {
+    const mappingId = c.req.param('mappingId');
+    const parsed = promptMappingSchema.safeParse(await c.req.json().catch(() => null));
+    if (!z.string().uuid().safeParse(mappingId).success || !parsed.success || !promptMappingTargetValid(parsed.data) || !promptParametersValid(parsed.data.parameters, parsed.data.target_type, parsed.data.target_ref))
+        return fail(c, 400, 'invalid_request', 'The mapping target must be a supported read-only prompt, MCP tool, or Base Skill.');
+    const aliasError = promptAliasTargetError(parsed.data.source_phrase, promptMappingEffectiveTargetRef(parsed.data));
+    if (aliasError) return fail(c, 400, 'invalid_request', aliasError);
+    const source = normalizePromptAliasTemplate(parsed.data.source_phrase);
+    const target = await pool.query('SELECT id FROM prompt_suggestion_catalog WHERE module_key=$1 AND lower(prompt)=lower($2) AND active=true', [parsed.data.module_key, parsed.data.target_prompt]);
+    if (!target.rowCount) return fail(c, 400, 'invalid_request', 'Choose a canonical prompt from the same module.');
+    try {
+        const result = await pool.query(`UPDATE prompt_mappings SET source_phrase=$2,normalized_source_phrase=$3,module_key=$4,target_type=$5,target_ref=$6,target_prompt=$7,parameters=$8,updated_by_email=$9,updated_at=now()
+          WHERE id=$1 RETURNING id,source_phrase,module_key,target_type,target_ref,target_prompt,parameters,active,created_by_email,updated_by_email,created_at,updated_at`,
+        [mappingId, parsed.data.source_phrase, source, parsed.data.module_key, parsed.data.target_type, parsed.data.target_ref, parsed.data.target_prompt,
+            JSON.stringify(parsed.data.parameters), c.get('platformAdmin').email]);
+        if (!result.rowCount) return fail(c, 404, 'not_found', 'The prompt mapping was not found.');
+        await pool.query(`INSERT INTO audit_events(tenant_id,correlation_id,actor_email,actor_kind,action,resource_type,resource_id,metadata)
+          VALUES(NULL,$1,$2,'platform_admin','prompt_mapping.updated','prompt_mapping',$3,$4)`,
+        [c.get('correlationId'), c.get('platformAdmin').email, mappingId, JSON.stringify({ module: parsed.data.module_key, target_type: parsed.data.target_type, target_ref: parsed.data.target_ref })]);
+        return c.json({ success: true, data: result.rows[0], correlation_id: c.get('correlationId') });
+    } catch (error) {
+        if ((error as { code?: string })?.code === '23505') return fail(c, 409, 'conflict', 'That source phrase is already mapped.');
+        throw error;
+    }
+});
+adminRoutes.delete('/prompt-mappings/:mappingId', async (c) => {
+    const mappingId = c.req.param('mappingId');
+    if (!z.string().uuid().safeParse(mappingId).success) return fail(c, 400, 'invalid_request', 'The mapping identifier is invalid.');
+    const result = await pool.query('DELETE FROM prompt_mappings WHERE id=$1 RETURNING id,module_key,target_type,target_ref', [mappingId]);
+    if (!result.rowCount) return fail(c, 404, 'not_found', 'The prompt mapping was not found.');
+    await pool.query(`INSERT INTO audit_events(tenant_id,correlation_id,actor_email,actor_kind,action,resource_type,resource_id,metadata)
+      VALUES(NULL,$1,$2,'platform_admin','prompt_mapping.deleted','prompt_mapping',$3,$4)`,
+    [c.get('correlationId'), c.get('platformAdmin').email, mappingId, JSON.stringify({ module: result.rows[0].module_key, target_type: result.rows[0].target_type, target_ref: result.rows[0].target_ref })]);
+    return c.json({ success: true, data: { deleted: true }, correlation_id: c.get('correlationId') });
+});
 async function procurementConversationHistoryEnabled(): Promise<boolean> {
     const result = await pool.query(`SELECT COALESCE(
       (SELECT (setting_value->>'enabled')::boolean FROM platform_runtime_settings
@@ -1855,6 +2119,71 @@ export const tenantMcpRoutes = new Hono<{ Variables: {
     correlationId: string;
     tenantAdmin: { id: string; tenantId: string; email: string };
 } }>();
+export type ResolvedPromptMapping = {
+    module: string;
+    target_type: 'prompt' | 'mcp_tool' | 'base_skill';
+    target_ref: string;
+    parameters: Record<string, unknown>;
+    target_prompt: string;
+    source_phrase: string;
+};
+let promptMappingMigrationWarningLogged = false;
+export async function resolvePromptMapping(_tenantId: string, message: string): Promise<{ message: string; mapping: ResolvedPromptMapping | null }> {
+    const normalized = normalizePromptText(message);
+    if (normalized.length < 2) return { message, mapping: null };
+    const tokens = normalized.split(' ');
+    const prefixes = tokens.map((_token, index) => tokens.slice(0, index + 1).join(' '));
+    let result;
+    try {
+        result = await pool.query(`SELECT source_phrase,normalized_source_phrase,module_key,target_type,target_ref,target_prompt,parameters
+          FROM prompt_mappings WHERE active=true
+            AND (normalized_source_phrase=ANY($1::text[]) OR (source_phrase LIKE '%{%' AND source_phrase LIKE '%}%'))
+          ORDER BY length(normalized_source_phrase) DESC LIMIT 250`, [prefixes]);
+    } catch (error) {
+        if ((error as { code?: string })?.code !== '42P01') throw error;
+        if (!promptMappingMigrationWarningLogged) {
+            console.warn(JSON.stringify({ event: 'prompt_mapping_migration_missing', migration: '032_tenant_prompt_suggestions_and_mappings' }));
+            promptMappingMigrationWarningLogged = true;
+        }
+        return { message, mapping: null };
+    }
+    const matches = result.rows.flatMap((row) => {
+        const effectiveTargetRef = row.target_type === 'prompt'
+            ? promptCanonicalTools[`${row.module_key}:${row.target_prompt}`] ?? promptCanonicalSkills[`${row.module_key}:${row.target_prompt}`] ?? ''
+            : String(row.target_ref ?? '');
+        const matched = matchPromptAliasTemplate(String(row.source_phrase), message, effectiveTargetRef);
+        return matched ? [{ row, matched,
+            literalWords: normalizePromptText(String(row.source_phrase).replace(/\{[a-z_]+\}/gi, ' ')).split(' ').filter(Boolean).length,
+            slotCount: (String(row.source_phrase).match(/\{[a-z_]+\}/gi) ?? []).length,
+        }] : [];
+    }).sort((left, right) => right.matched.end - left.matched.end
+        || right.literalWords - left.literalWords
+        || left.slotCount - right.slotCount);
+    const selectedMatch = matches[0];
+    if (!selectedMatch) return { message, mapping: null };
+    const selected = selectedMatch.row;
+    const suffix = message.slice(selectedMatch.matched.end).trim();
+    const capturedPrompt = selectedMatch.matched.captures.map((capture) => capture.value).join(' ');
+    const targetPrompt = String(selected.target_prompt);
+    const parameters = selected.parameters && typeof selected.parameters === 'object' && !Array.isArray(selected.parameters) ? selected.parameters as Record<string, unknown> : {};
+    const capturedParameters = promptAliasParametersForSlots(
+        selected.target_type === 'prompt'
+            ? promptCanonicalTools[`${selected.module_key}:${selected.target_prompt}`] ?? promptCanonicalSkills[`${selected.module_key}:${selected.target_prompt}`] ?? ''
+            : String(selected.target_ref ?? ''),
+        selectedMatch.matched.captures,
+    );
+    return {
+        message: [targetPrompt, capturedPrompt, suffix].filter(Boolean).join(' '),
+        mapping: {
+            module: String(selected.module_key),
+            target_type: selected.target_type,
+            target_ref: String(selected.target_ref ?? ''),
+            parameters: mergePromptMappingParameters(parameters, capturedParameters),
+            target_prompt: targetPrompt,
+            source_phrase: String(selected.source_phrase),
+        },
+    };
+}
 function setTenantSessionCookies(c, token, csrf) {
     const base = { path: '/', httpOnly: true, secure: env.BACKOFFICE_COOKIE_SECURE, sameSite: 'Lax', maxAge: ADMIN_SESSION_SECONDS };
     setCookie(c, TENANT_SESSION_COOKIE, token, base);
@@ -1933,6 +2262,24 @@ const requireTenantAdmin = async (c, next) => {
     void pool.query('UPDATE tenant_admin_sessions SET last_seen_at=now() WHERE token_hash=$1', [hashToken(token)]).catch(() => undefined);
     await next();
 };
+tenantMcpRoutes.get('/prompt-suggestions', requireTenantAdmin, async (c) => {
+    const query = c.req.query('q') ?? '';
+    if (query.length > 100) return fail(c, 400, 'invalid_request', 'The search phrase is too long.');
+    const items = await promptSuggestionsForQuery(c.get('tenantAdmin').tenantId, query);
+    return c.json({ success: true, data: { items }, correlation_id: c.get('correlationId') });
+});
+tenantMcpRoutes.delete('/prompt-suggestions/:suggestionId', requireTenantAdmin, async (c) => {
+    const suggestionId = c.req.param('suggestionId');
+    if (!z.string().uuid().safeParse(suggestionId).success) return fail(c, 400, 'invalid_request', 'The suggestion identifier is invalid.');
+    const actor = c.get('tenantAdmin');
+    const exists = await pool.query('SELECT id FROM prompt_suggestion_catalog WHERE id=$1 AND active=true', [suggestionId]);
+    if (!exists.rowCount) return fail(c, 404, 'not_found', 'The suggestion was not found.');
+    await dismissPromptSuggestion(actor.tenantId, suggestionId, actor.email);
+    await pool.query(`INSERT INTO audit_events(tenant_id,correlation_id,actor_email,actor_kind,action,resource_type,resource_id,metadata)
+      VALUES($1,$2,$3,'tenant_admin','prompt_suggestion.dismissed','prompt_suggestion',$4,'{}')`,
+    [actor.tenantId, c.get('correlationId'), actor.email, suggestionId]);
+    return c.json({ success: true, data: { dismissed: true }, correlation_id: c.get('correlationId') });
+});
 tenantMcpRoutes.get('/auth/session', requireTenantAdmin, async (c) => {
     const actor = c.get('tenantAdmin');
     const result = await pool.query('SELECT id,name,status FROM tenants WHERE id=$1', [actor.tenantId]);

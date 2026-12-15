@@ -244,7 +244,7 @@ function ProductImageReindex({ onOpenMcp, onSessionExpired }: { onOpenMcp: () =>
                       const visualTags = [item.visual_tags?.item_types, item.visual_tags?.visible_colors, item.visual_tags?.stone_shapes,
                         item.visual_tags?.design_features, item.visual_tags?.search_tags].flat().filter((tag): tag is string => typeof tag === 'string');
                       return <li key={item.product_id}>
-                      <span><b>{item.product_name || item.sku || 'Unnamed product'}</b><small>{item.sku ? `SKU ${item.sku} · ` : ''}ID {item.product_id}</small></span>
+                      <span><b>{item.product_name || item.sku || 'Unnamed product'}</b>{item.sku && <small>SKU {item.sku}</small>}</span>
                       <span className={`tenant-image-history-status ${item.status}`}>{item.status}</span>
                       {!!visualTags.length && <small>AI visual tags: {visualTags.join(', ')}</small>}
                       {item.error_code && <small className="tenant-image-history-error">{item.error_code}</small>}

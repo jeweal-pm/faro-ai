@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { FormEvent, useEffect, useRef, useState } from 'react';
-import { Activity, Boxes, BrainCircuit, Building2, Check, ChevronRight, CircleDollarSign, Database, KeyRound, LoaderCircle, LogIn, LogOut, Plus, Settings2, ShieldCheck, Sparkles, Workflow } from 'lucide-react';
+import { Activity, Boxes, BrainCircuit, Building2, Check, ChevronRight, CircleDollarSign, Database, KeyRound, LoaderCircle, LogIn, LogOut, MessageSquareText, Plus, Settings2, ShieldCheck, Sparkles, Workflow, X } from 'lucide-react';
 
 type ApiResult<T> = { success: boolean; data?: T; error?: string; message?: string };
 type Tenant = { id: string; name: string; status: string; available_credits: number; used_credits: number; available_reindex_credits: number; reserved_reindex_credits: number; used_reindex_credits: number };
@@ -16,7 +16,7 @@ type McpConnection = {
   connection_status: 'untested' | 'connected' | 'error'; discovered_tools: string[]; allowed_tools: string[];
   secret_hint: string | null; last_checked_at: string | null; last_error_code: string | null;
 };
-export type Section = 'overview' | 'tenants' | 'providers' | 'routing' | 'skills' | 'knowledge' | 'mcp' | 'learning' | 'audit' | 'settings' | 'debug';
+export type Section = 'overview' | 'tenants' | 'providers' | 'routing' | 'skills' | 'knowledge' | 'mcp' | 'learning' | 'audit' | 'settings' | 'debug' | 'suggestions' | 'prompt-mapping';
 
 async function adminApi<T>(path: string, init?: RequestInit): Promise<ApiResult<T>> {
   return await requestApi<T>('/api/admin', path, init);
@@ -290,6 +290,8 @@ export default function AdminConsole({ section }: { section: Section }) {
     { id: 'skills', label: 'Base Skills', icon: Sparkles },
     { id: 'knowledge', label: 'Knowledge & jobs', icon: Database },
     { id: 'mcp', label: 'MCP connections', icon: Boxes },
+    { id: 'suggestions', label: 'Suggestion management', icon: MessageSquareText },
+    { id: 'prompt-mapping', label: 'Prompt mapping', icon: Workflow },
     { id: 'debug', label: 'Tenant Debug', icon: KeyRound },
     { id: 'learning', label: 'Learning & training', icon: Sparkles },
     { id: 'audit', label: 'Audit trail', icon: ShieldCheck },
@@ -366,6 +368,8 @@ export default function AdminConsole({ section }: { section: Section }) {
           <section className="panel"><PanelTitle title="Tenant MCP connections" />{tenants.length ? <McpConnections tenants={tenants} /> : <Empty text="Create a tenant before configuring MCP connections." />}</section>
           <section className="panel"><PanelTitle title="Existing tenant MCP sources" />{tenants[0] ? <McpSources tenantId={tenants[0].id} /> : <Empty text="No tenant is available." />}</section>
         </>}
+        {section === 'suggestions' && <><PageTitle eyebrow="TENANT DISCOVERY" title="Suggestion management" description="Hide a catalog suggestion for one tenant. Other tenants keep seeing it." /><SuggestionManagement tenants={tenants} /></>}
+        {section === 'prompt-mapping' && <><PageTitle eyebrow="PROMPT ROUTING" title="Prompt mapping" description="Map a short phrase to an implemented read-only prompt, MCP tool, or Base Skill. The normal tenant, GIS permission, and tool approval checks still apply when a prompt is submitted." /><PromptMappingManagement /></>}
         {section === 'debug' && <><PageTitle eyebrow="TENANT-SCOPED DEBUG" title="Tenant Debug" description="Select a tenant, then sign in with that tenant's own administrator account to inspect its MCP configuration." /><TenantDebug tenants={tenants} /></>}
         {section === 'learning' && <><PageTitle eyebrow="CONSENTED IMPROVEMENT" title="Learning & training" description="Review opted-in AI interactions, add approved answers to tenant search, and prepare supervised fine-tuning datasets." /><LearningOperations tenants={tenants} /></>}
         {section === 'audit' && <><PageTitle eyebrow="ACCOUNTABILITY" title="Audit trail" description="Review platform changes and tenant operations." /><section className="panel">{audit.map((event) => <div className="audit-row roomy" key={event.id}><span className="audit-icon"><ShieldCheck size={13} /></span><div><b>{event.action.replaceAll('.', ' ')}</b><small>{event.actor_email ?? 'System'} Â· {event.resource_type} Â· {event.tenant_id ? `tenant ${event.tenant_id.slice(0, 8)}â€¦` : 'platform'} Â· {new Date(event.created_at).toLocaleString()}</small></div></div>)}</section></>}
@@ -379,6 +383,193 @@ function Stat({ icon: Icon, label, value, sub }: { icon: typeof Activity; label:
 function PanelTitle({ title, action, href }: { title: string; action?: string; href?: string }) { return <div className="panel-title"><h2>{title}</h2>{action && href && <Link href={href}>{action}<ChevronRight size={14} /></Link>}</div>; }
 function PageTitle({ eyebrow, title, description }: { eyebrow: string; title: string; description: string }) { return <div className="page-heading"><div><p className="eyebrow">{eyebrow}</p><h1>{title}</h1><p>{description}</p></div></div>; }
 function Empty({ text }: { text: string }) { return <div className="empty-state"><Boxes size={22} /><p>{text}</p></div>; }
+
+type PromptSuggestionItem = { id: string; prompt: string; module: string };
+function SuggestionManagement({ tenants }: { tenants: Tenant[] }) {
+  const [tenantId, setTenantId] = useState(tenants[0]?.id ?? '');
+  const [items, setItems] = useState<PromptSuggestionItem[]>([]);
+  const [loadingSuggestions, setLoadingSuggestions] = useState(false);
+  const [busyId, setBusyId] = useState('');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  useEffect(() => { if (!tenantId && tenants[0]) setTenantId(tenants[0].id); }, [tenants, tenantId]);
+  useEffect(() => {
+    if (!tenantId) return;
+    let active = true;
+    setLoadingSuggestions(true); setError(''); setNotice('');
+    void adminApi<{ items: PromptSuggestionItem[] }>(`/tenants/${tenantId}/prompt-suggestions`)
+      .then((result) => { if (active) { setItems(result.data?.items ?? []); if (!result.success) setError(result.message ?? 'Suggestions could not be loaded.'); } })
+      .catch(() => { if (active) setError('Suggestions could not be loaded.'); })
+      .finally(() => { if (active) setLoadingSuggestions(false); });
+    return () => { active = false; };
+  }, [tenantId]);
+  async function hideSuggestion(item: PromptSuggestionItem) {
+    setBusyId(item.id); setError(''); setNotice('');
+    try {
+      const result = await adminApi(`/tenants/${tenantId}/prompt-suggestions/${item.id}`, { method: 'DELETE', body: '{}' });
+      if (!result.success) { setError(result.message ?? 'The suggestion could not be hidden.'); return; }
+      setItems((current) => current.filter((row) => row.id !== item.id));
+      setNotice(`Hidden “${item.prompt}” for ${tenants.find((tenant) => tenant.id === tenantId)?.name ?? 'this tenant'}.`);
+    } catch { setError('The suggestion could not be hidden.'); }
+    finally { setBusyId(''); }
+  }
+  return <section className="panel">
+    {tenants.length === 0 ? <Empty text="Create a tenant before managing tenant-specific suggestions." /> : <>
+      <label className="routing-tenant">Tenant<select value={tenantId} onChange={(event) => setTenantId(event.target.value)}>{tenants.map((tenant) => <option key={tenant.id} value={tenant.id}>{tenant.name}</option>)}</select></label>
+      {error && <p className="form-error" role="alert">{error}</p>}{notice && <p className="form-success" role="status">{notice}</p>}
+      {loadingSuggestions ? <div className="empty-state"><LoaderCircle className="spin" size={20} /><p>Loading suggestions…</p></div> : items.length === 0 ? <Empty text="This tenant has hidden every active suggestion." /> : <div className="table-wrap"><table><thead><tr><th>Prompt</th><th>Module</th><th>Action</th></tr></thead><tbody>{items.map((item) => <tr key={item.id}><td>{item.prompt}</td><td>{item.module.replaceAll('_', ' ')}</td><td><button className="danger-button compact" type="button" disabled={busyId === item.id} onClick={() => void hideSuggestion(item)}>{busyId === item.id ? 'Hiding…' : <><X size={14} /> Delete</>}</button></td></tr>)}</tbody></table></div>}
+    </>}
+  </section>;
+}
+
+type PromptMappingItem = { id: string; source_phrase: string; module_key: string; target_type: 'prompt' | 'mcp_tool' | 'base_skill'; target_ref: string; target_prompt: string; parameters: Record<string, unknown>; active: boolean };
+type PromptMappingParameterSuggestion = { id: string; label: string; description: string; parameters: Record<string, unknown> };
+type PromptMappingTargetGuide = { description: string; parameter_help: string; placeholder: string; suggestions: PromptMappingParameterSuggestion[] };
+type PromptAliasSlotGuide = { name: string; description: string };
+type PromptMappingCatalog = { items: PromptMappingItem[]; modules: string[]; prompts: Record<string, string[]>; targets: { mcp_tools: Record<string, string[]>; base_skills: Record<string, string[]>; prompt_tools: Record<string, string>; prompt_skills: Record<string, string>; guides: Record<string, PromptMappingTargetGuide>; alias_slots: Record<string, PromptAliasSlotGuide[]> } };
+type PromptMappingDraft = { source_phrase: string; module_key: string; target_type: PromptMappingItem['target_type']; target_ref: string; target_prompt: string; parametersText: string };
+
+function mergeSuggestedParameters(current: Record<string, unknown>, suggested: Record<string, unknown>): Record<string, unknown> {
+  const merged = { ...current };
+  for (const [key, value] of Object.entries(suggested)) {
+    const currentValue = merged[key];
+    if (currentValue && value && !Array.isArray(currentValue) && !Array.isArray(value)
+      && typeof currentValue === 'object' && typeof value === 'object') {
+      merged[key] = mergeSuggestedParameters(currentValue as Record<string, unknown>, value as Record<string, unknown>);
+    } else {
+      merged[key] = value;
+    }
+  }
+  return merged;
+}
+
+function PromptMappingManagement() {
+  const blank = { source_phrase: '', module_key: 'custom_orders', target_type: 'prompt' as const, target_ref: '', target_prompt: '', parametersText: '{}' };
+  const [catalog, setCatalog] = useState<PromptMappingCatalog | null>(null);
+  const [draft, setDraft] = useState<PromptMappingDraft>(blank);
+  const [editingId, setEditingId] = useState('');
+  const [loadingMappings, setLoadingMappings] = useState(true);
+  const [savingMapping, setSavingMapping] = useState(false);
+  const [busyId, setBusyId] = useState('');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  async function loadMappings() {
+    setLoadingMappings(true); setError('');
+    try {
+      const result = await adminApi<PromptMappingCatalog>('/prompt-mappings');
+      if (!result.success || !result.data) { setError(result.message ?? 'Prompt mappings could not be loaded.'); return; }
+      setCatalog(result.data);
+      setDraft((current) => ({ ...current, target_prompt: current.target_prompt || result.data?.prompts[current.module_key]?.[0] || '' }));
+    } catch { setError('Prompt mappings could not be loaded.'); }
+    finally { setLoadingMappings(false); }
+  }
+  useEffect(() => { void loadMappings(); }, []);
+  const canonicalTargetKey = `${draft.module_key}:${draft.target_prompt}`;
+  const canonicalTool = catalog?.targets.prompt_tools[canonicalTargetKey] ?? '';
+  const canonicalSkill = catalog?.targets.prompt_skills[canonicalTargetKey] ?? '';
+  const targetOptions = draft.target_type === 'mcp_tool' ? (catalog?.targets.mcp_tools[draft.module_key] ?? []).filter((target) => target === canonicalTool)
+    : draft.target_type === 'base_skill' ? (catalog?.targets.base_skills[draft.module_key] ?? []).filter((target) => target === canonicalSkill) : [];
+  const canSetCustomParameters = draft.target_type === 'mcp_tool' || (draft.target_type === 'base_skill' && draft.target_ref === 'base.jewelry-search');
+  const targetGuide = draft.target_type === 'prompt' ? undefined : catalog?.targets.guides[draft.target_ref];
+  const aliasTargetRef = draft.target_type === 'prompt' ? canonicalTool || canonicalSkill : draft.target_ref;
+  const aliasSlots = catalog?.targets.alias_slots?.[aliasTargetRef] ?? [];
+  const promptOptions = catalog?.prompts[draft.module_key] ?? [];
+  function addSuggestedParameters(suggested: Record<string, unknown>) {
+    setError(''); setNotice('');
+    let current: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(draft.parametersText || '{}');
+      if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') throw new Error();
+      current = parsed as Record<string, unknown>;
+    } catch {
+      setError('Fix the JSON before adding a parameter suggestion.');
+      return;
+    }
+    setDraft((value) => ({ ...value, parametersText: JSON.stringify(mergeSuggestedParameters(current, suggested), null, 2) }));
+  }
+  function changeModule(module_key: string) {
+    setDraft((current) => {
+      const target_prompt = catalog?.prompts[module_key]?.[0] ?? '';
+      const key = `${module_key}:${target_prompt}`;
+      const target_ref = current.target_type === 'mcp_tool' ? catalog?.targets.prompt_tools[key] ?? ''
+        : current.target_type === 'base_skill' ? catalog?.targets.prompt_skills[key] ?? '' : '';
+      return { ...current, module_key, target_ref, target_prompt, parametersText: '{}' };
+    });
+  }
+  async function saveMapping(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); setError(''); setNotice('');
+    let parameters: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(draft.parametersText || '{}');
+      if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') throw new Error();
+      parameters = parsed as Record<string, unknown>;
+    } catch { setError('Custom parameters must be a JSON object, for example {"limit":20}.'); return; }
+    setSavingMapping(true);
+    try {
+      const body = { source_phrase: draft.source_phrase, module_key: draft.module_key, target_type: draft.target_type,
+        target_ref: draft.target_ref, target_prompt: draft.target_prompt, parameters };
+      const result = await adminApi<PromptMappingItem>(editingId ? `/prompt-mappings/${editingId}` : '/prompt-mappings', {
+        method: editingId ? 'PUT' : 'POST', body: JSON.stringify(body),
+      });
+      if (!result.success) { setError(result.message ?? 'The mapping could not be saved.'); return; }
+      setNotice(editingId ? 'Prompt mapping updated.' : 'Prompt mapping created.');
+      setEditingId('');
+      setDraft({ ...blank, target_prompt: catalog?.prompts[blank.module_key]?.[0] ?? '' });
+      await loadMappings();
+    } catch { setError('The mapping could not be saved.'); }
+    finally { setSavingMapping(false); }
+  }
+  function editMapping(item: PromptMappingItem) {
+    setEditingId(item.id); setNotice(''); setError('');
+    setDraft({ source_phrase: item.source_phrase, module_key: item.module_key, target_type: item.target_type,
+      target_ref: item.target_ref, target_prompt: item.target_prompt, parametersText: JSON.stringify(item.parameters ?? {}, null, 2) });
+  }
+  async function deleteMapping(item: PromptMappingItem) {
+    setBusyId(item.id); setError(''); setNotice('');
+    try {
+      const result = await adminApi(`/prompt-mappings/${item.id}`, { method: 'DELETE', body: '{}' });
+      if (!result.success) { setError(result.message ?? 'The mapping could not be deleted.'); return; }
+      if (editingId === item.id) { setEditingId(''); setDraft(blank); }
+      setNotice(`Removed the mapping for “${item.source_phrase}”.`);
+      await loadMappings();
+    } catch { setError('The mapping could not be deleted.'); }
+    finally { setBusyId(''); }
+  }
+  return <>
+    <section className="panel">
+      <form className="prompt-mapping-form" onSubmit={(event) => void saveMapping(event)}>
+        <div className="prompt-mapping-grid">
+          <label className="prompt-alias-field">Prompt alias<input value={draft.source_phrase} onChange={(event) => setDraft((current) => ({ ...current, source_phrase: event.target.value }))} placeholder="sales {period}" required maxLength={120} />
+            <span>Use curly placeholders as whole words. Captured values stay in the submitted prompt and are passed only to fields supported by the selected target.</span>
+            <span><b>Supported for {aliasTargetRef || 'this canonical prompt'}:</b> {aliasSlots.length ? aliasSlots.map((slot) => <span className="prompt-alias-slot" key={slot.name}><code>{`{${slot.name}}`}</code> {slot.description}</span>) : 'No typed placeholders are available for this target; use a literal alias.'}</span>
+          </label>
+          <label>Module<select value={draft.module_key} onChange={(event) => changeModule(event.target.value)}>{(catalog?.modules ?? []).map((module) => <option key={module} value={module}>{module.replaceAll('_', ' ')}</option>)}</select></label>
+          <label>Target type<select value={draft.target_type} onChange={(event) => { const target_type = event.target.value as PromptMappingItem['target_type']; const key = `${draft.module_key}:${draft.target_prompt}`; const target_ref = target_type === 'mcp_tool' ? catalog?.targets.prompt_tools[key] ?? '' : target_type === 'base_skill' ? catalog?.targets.prompt_skills[key] ?? '' : ''; setDraft((current) => ({ ...current, target_type, target_ref, parametersText: target_type === 'mcp_tool' ? current.parametersText : '{}' })); }}><option value="prompt">Canonical prompt</option><option value="mcp_tool">Read-only MCP tool</option><option value="base_skill">Read-only Base Skill</option></select></label>
+          {draft.target_type !== 'prompt' && <label>Target function<select value={draft.target_ref} onChange={(event) => setDraft((current) => ({ ...current, target_ref: event.target.value, parametersText: '{}' }))} required><option value="">Select a read-only target</option>{targetOptions.map((target) => <option key={target} value={target}>{target}</option>)}</select></label>}
+          <label>Canonical prompt<select value={draft.target_prompt} onChange={(event) => { const target_prompt = event.target.value; const key = `${draft.module_key}:${target_prompt}`; const target_ref = draft.target_type === 'mcp_tool' ? catalog?.targets.prompt_tools[key] ?? '' : draft.target_type === 'base_skill' ? catalog?.targets.prompt_skills[key] ?? '' : ''; setDraft((current) => ({ ...current, target_prompt, target_ref, parametersText: current.target_ref === target_ref ? current.parametersText : '{}' })); }} required><option value="">Select a supported prompt</option>{promptOptions.map((prompt) => <option key={prompt} value={prompt}>{prompt}</option>)}</select></label>
+          {canSetCustomParameters && <label className="prompt-mapping-parameters">Custom parameters (JSON)<textarea rows={5} value={draft.parametersText} onChange={(event) => setDraft((current) => ({ ...current, parametersText: event.target.value }))} placeholder={targetGuide?.placeholder ?? '{}'} aria-describedby="prompt-mapping-parameter-help" /></label>}
+        </div>
+        {draft.target_type !== 'prompt' && <section className="prompt-mapping-guide" aria-live="polite">
+          <div><strong>{draft.target_ref || 'Target function'}{targetGuide ? ` · ${targetGuide.description}` : ''}</strong>
+            <p id="prompt-mapping-parameter-help">{targetGuide?.parameter_help ?? (draft.target_ref ? 'This target does not accept custom parameters.' : 'Choose a target function to see its supported parameters.')}</p>
+            {canSetCustomParameters && targetGuide && <>
+              <h3>Parameter suggestions</h3><p className="prompt-mapping-suggestion-note">Click to add or update these fields in the JSON. Other fields are kept; replace example values before saving.</p>
+              <div className="prompt-mapping-parameter-suggestions">{targetGuide.suggestions.map((item) => <button key={item.id} type="button" onClick={() => addSuggestedParameters(item.parameters)} title={item.description}>
+                <span>{item.label}</span><small>{item.description}</small>
+              </button>)}</div>
+            </>}
+          </div>
+        </section>}
+        <p className="form-footnote">Mappings are tenant-independent and read-only in this release. The selected prompt is submitted through FaroAI’s normal scope, GIS View permission, and MCP approval checks.</p>
+        <div className="inline-actions"><button className="primary-button compact" type="submit" disabled={savingMapping || loadingMappings || !catalog}>{savingMapping ? 'Saving…' : editingId ? 'Save mapping' : 'Add mapping'}</button>{editingId && <button className="secondary-button compact" type="button" onClick={() => { setEditingId(''); setDraft(blank); }}>Cancel edit</button>}</div>
+      </form>
+    </section>
+    <section className="panel"><div className="panel-title"><h2>Prompt mappings</h2><span>{catalog?.items.length ?? 0} active mappings</span></div>
+      {error && <p className="form-error" role="alert">{error}</p>}{notice && <p className="form-success" role="status">{notice}</p>}
+      {loadingMappings ? <div className="empty-state"><LoaderCircle className="spin" size={20} /><p>Loading prompt mappings…</p></div> : !catalog?.items.length ? <Empty text="No prompt aliases have been configured." /> : <div className="table-wrap"><table><thead><tr><th>Prompt alias</th><th>Module</th><th>Target</th><th>Canonical prompt</th><th>Action</th></tr></thead><tbody>{catalog.items.map((item) => <tr key={item.id}><td>{item.source_phrase}</td><td>{item.module_key.replaceAll('_', ' ')}</td><td>{item.target_type === 'prompt' ? 'Prompt' : item.target_ref}<small>{item.target_type}</small></td><td>{item.target_prompt}</td><td><div className="inline-actions"><button className="secondary-button compact" type="button" onClick={() => editMapping(item)}>Edit</button><button className="danger-button compact" type="button" disabled={busyId === item.id} onClick={() => void deleteMapping(item)}>{busyId === item.id ? 'Removing…' : 'Delete'}</button></div></td></tr>)}</tbody></table></div>}
+    </section>
+  </>;
+}
 
 type BaseSkillCatalog = { release: string; release_digest: string; skills: Array<{ id: string; name: string; description: string; version: string; status: 'ready' | 'planned'; executor: string }> };
 function BaseSkills() {

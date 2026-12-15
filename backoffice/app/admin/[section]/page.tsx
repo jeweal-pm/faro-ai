@@ -12,6 +12,8 @@ const sections = new Set<Section>([
   'learning',
   'audit',
   'settings',
+  'suggestions',
+  'prompt-mapping',
 ]);
 
 export default async function AdminSectionPage({ params }: { params: Promise<{ section: string }> }) {

@@ -13,6 +13,7 @@ import time
 import threading
 import uuid
 import unicodedata
+from difflib import SequenceMatcher
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
@@ -35,7 +36,7 @@ from psycopg.rows import dict_row
 
 from .security import verify_internal_request
 from .base_skills import SkillRegistryError, eligible_chat_skill, get_base_skills
-from .routing import available_mcp_sources, call_approved_mcp_tool, call_live_tool, call_product_mcp_tool, choose_document_model, choose_procurement_plan, choose_product_generation_model, choose_route, is_product_discovery_query, is_simple_po_read_prompt, list_approved_mcp_tool_specs, mcp_test_error_code, normalize_compact_product_query, test_mcp_connection
+from .routing import READ_ONLY_MCP_TOOLS, available_mcp_sources, call_approved_mcp_tool, call_live_tool, call_product_mcp_tool, choose_document_model, choose_procurement_plan, choose_product_generation_model, choose_route, is_product_discovery_query, is_simple_po_read_prompt, list_approved_mcp_tool_specs, mcp_test_error_code, normalize_compact_product_query, test_mcp_connection
 from .mcp_products import remove_excluded_stone_shapes
 from .skill_analysis import analyze_loaded_purchase_orders
 from .gis_permissions import authorize_gis_module_view, gis_view_module_for_prompt
@@ -54,6 +55,11 @@ from .short_prompts import (expand_short_birthday_prompt, expand_short_po_prompt
                             parse_po_approval_help_target, parse_short_po_supplier_query)
 from .prompt_matching import (is_compact_catalog_probe, suggest_product_empty_result_prompts,
                               suggest_prompts)
+from .mobile_prompt_resolution import (
+    _GIS_VIEW_BY_MODULE as MOBILE_GIS_VIEW_BY_MODULE,
+    MODULE_BY_TOOL as MOBILE_MODULE_BY_TOOL,
+    resolve_mobile_prompt_candidates,
+)
 from .pos_menu_prompts import match_pos_menu_prompt
 from .settings import settings
 
@@ -278,6 +284,8 @@ class CustomerBirthdayLookupRequest(BaseModel):
     correlation_id: str = Field(min_length=8, max_length=80, pattern=r"^[A-Za-z0-9._-]+$")
     message: str = Field(min_length=1, max_length=500)
     mcp_connection: MCPConnectionConfig
+    limit: int = Field(default=25, ge=1, le=100)
+    offset: int = Field(default=0, ge=0, le=100000)
 
 
 class DocumentLayoutPatch(BaseModel):
@@ -348,12 +356,52 @@ class ChatRequest(BaseModel):
     provider_candidates: list[ModelConfig] = Field(default_factory=list, max_length=100)
     mcp_connections: list[MCPConnectionConfig] = Field(default_factory=list, max_length=20)
     message: str = Field(min_length=1, max_length=500)
+    prompt_mapping: dict[str, Any] | None = None
     image_base64: str | None = Field(default=None, max_length=2_000_000)
     image_media_type: Literal["image/jpeg", "image/png", "image/webp"] | None = None
     image_query_credit_reserved: bool = False
     image_text_search_credit_reserved: bool = False
     history: list[HistoryItem] = Field(default_factory=list, max_length=8)
     state: dict[str, Any] = Field(default_factory=dict)
+    # Gateway-only: opaque server-stored route plan minted by the mobile
+    # candidate resolver. Never accepted from the iOS-facing request.
+    mobile_route: dict[str, Any] | None = None
+    mobile_page: int = Field(default=1, ge=1, le=10000)
+    mobile_page_size: int = Field(default=25, ge=1, le=100)
+
+
+class MobilePromptAlternative(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1, max_length=500)
+    asr_confidence: float | None = Field(default=None, ge=0, le=1)
+
+
+class MobilePromptCandidatesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tenant_id: uuid.UUID
+    correlation_id: str = Field(min_length=8, max_length=80, pattern=r"^[A-Za-z0-9._-]+$")
+    text: str = Field(min_length=1, max_length=500)
+    request_id: uuid.UUID | None = None
+    transcript_alternatives: list[MobilePromptAlternative] = Field(default_factory=list, max_length=5)
+    locale: str = Field(default="en", max_length=32, pattern=r"^(?:en|th)(?:-[A-Za-z0-9]{2,8})*$")
+    scopes: list[str] = Field(default_factory=list, max_length=30)
+    mcp_connections: list[MCPConnectionConfig] = Field(default_factory=list, max_length=20)
+
+
+class MobilePromptExecutionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tenant_id: uuid.UUID
+    correlation_id: str = Field(min_length=8, max_length=80, pattern=r"^[A-Za-z0-9._-]+$")
+    consent: dict[str, bool]
+    scopes: list[str] = Field(default_factory=list, max_length=30)
+    decision_api_key: str = Field(default="", max_length=4000)
+    provider_candidates: list[ModelConfig] = Field(default_factory=list, max_length=100)
+    mcp_connections: list[MCPConnectionConfig] = Field(default_factory=list, max_length=20)
+    prompt: str = Field(min_length=1, max_length=500)
+    mobile_route: dict[str, Any]
+    page: int = Field(default=1, ge=1, le=10000)
+    page_size: int = Field(default=25, ge=1, le=100)
+    image_text_search_credit_reserved: bool = False
 
 
 class FeedbackRequest(BaseModel):
@@ -3578,6 +3626,8 @@ def _customer_age(dob: Any, today: date) -> int | None:
 def customer_birthday_lookup(request: CustomerBirthdayLookupRequest) -> dict[str, Any]:
     tenant_id = str(request.tenant_id)
     filters = _parse_customer_birthday_prompt(request.message)
+    filters["limit"] = request.limit
+    filters["offset"] = request.offset
     connection = request.mcp_connection.model_dump()
     authorization = authorize_gis_module_view(tenant_id, connection, "Customer")
     if authorization is None:
@@ -4619,6 +4669,27 @@ def chat(request: ChatRequest) -> dict[str, Any]:
     message = original_message
     if not message:
         raise HTTPException(status_code=400, detail="empty_message")
+    prompt_mapping = request.prompt_mapping if isinstance(request.prompt_mapping, dict) else None
+    if (prompt_mapping and prompt_mapping.get("target_type") == "base_skill"
+            and prompt_mapping.get("module") == "products"
+            and prompt_mapping.get("target_ref") == "base.jewelry-search"
+            and isinstance(prompt_mapping.get("parameters"), dict)):
+        raw_parameters = prompt_mapping["parameters"]
+        allowed_parameter_keys = {"product_type", "metal", "metal_color", "metal_karat", "stone_type", "stone_shape",
+                                  "price_min", "price_max", "price_currency", "selected_facets"}
+        safe_parameters: dict[str, Any] = {}
+        for key, value in raw_parameters.items():
+            if key not in allowed_parameter_keys:
+                continue
+            if key in {"price_min", "price_max"}:
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and 0 <= value <= 1_000_000_000:
+                    safe_parameters[key] = value
+            elif key == "selected_facets":
+                if isinstance(value, dict) and len(value) <= 12:
+                    safe_parameters[key] = value
+            elif isinstance(value, str) and len(value) <= 120:
+                safe_parameters[key] = value
+        request.state = {**request.state, **safe_parameters}
     message = normalize_compact_product_query(message)
     lang = language_of(message)
     approval_target = parse_approve_po_target(message)
@@ -4653,7 +4724,7 @@ def chat(request: ChatRequest) -> dict[str, Any]:
                 "prompt_suggestions": [], "ai": False, "decision_used": False,
                 "learning_candidate_recorded": False}
     image_bytes = _decode_search_image(request)
-    eligible_candidates = request.provider_candidates
+    eligible_candidates = [] if request.mobile_route else request.provider_candidates
     if image_bytes is not None:
         eligible_candidates = [item for item in request.provider_candidates if _image_model_is_eligible(item)]
     requested_catalog_query = request.state.get("discovery_query")
@@ -4833,6 +4904,12 @@ def chat(request: ChatRequest) -> dict[str, Any]:
         # different intent, and the GIS permission check must run before MCP.
         route_message = message
     required_module = gis_view_module_for_prompt(route_message)
+    mobile_related_module = request.mobile_route.get("related_module") if isinstance(request.mobile_route, dict) else None
+    mobile_view_module = MOBILE_GIS_VIEW_BY_MODULE.get(str(mobile_related_module or ""))
+    if request.mobile_route and mobile_related_module not in MOBILE_GIS_VIEW_BY_MODULE:
+        raise HTTPException(status_code=400, detail="mobile_candidate_invalid")
+    if mobile_view_module:
+        required_module = mobile_view_module
     if is_sales_overview_prompt(route_message) or requested_sales_page_type:
         required_module = "Analytical_reports"
     # When the caller supplied a signed GIS actor, resolve View access before
@@ -4866,6 +4943,51 @@ def chat(request: ChatRequest) -> dict[str, Any]:
             "tool": "search_products", "search_query": " ".join(image_query_skus),
             "search_filters": {}, "candidate_id": None, "decision_used": False,
         }
+    elif request.mobile_route:
+        raw_route = request.mobile_route.get("route")
+        if not isinstance(raw_route, dict):
+            raise HTTPException(status_code=400, detail="mobile_candidate_invalid")
+        route = dict(raw_route)
+        route_intent = route.get("intent")
+        route_tool = route.get("tool")
+        route_module = str(request.mobile_route.get("related_module") or "")
+        route_source_id = route.get("source_id")
+        if route_intent == "live":
+            if not isinstance(route_tool, str) or route_tool not in READ_ONLY_MCP_TOOLS:
+                raise HTTPException(status_code=400, detail="mobile_candidate_invalid")
+            if MOBILE_MODULE_BY_TOOL.get(route_tool) != route_module:
+                raise HTTPException(status_code=400, detail="mobile_candidate_invalid")
+            route_source = next((source for source in sources
+                                 if str(source.get("id") or source.get("source_id") or "") == str(route_source_id)
+                                 and source.get("integration_key") == "gis"), None)
+            if not route_source or route_tool not in (route_source.get("allowed_tools") or []):
+                raise HTTPException(status_code=409, detail="mobile_candidate_no_longer_available")
+            route["tool_arguments"] = dict(route.get("tool_arguments") or {})
+            if route_tool == "search_exchange_transactions":
+                route["tool_arguments"].update({"page": request.mobile_page, "limit": request.mobile_page_size})
+            elif route_tool in {
+                "search_products", "search_purchase_orders", "search_outstanding_purchase_orders",
+                "search_pos_transactions", "search_custom_orders", "search_refunds", "search_reservations",
+                "search_receipts", "search_repair_orders", "search_wishlists", "search_customer_transactions",
+                "search_quotations", "search_gift_cards", "search_appointments", "search_location_zones",
+            }:
+                route["tool_arguments"].update({
+                    "limit": request.mobile_page_size,
+                    "offset": (request.mobile_page - 1) * request.mobile_page_size,
+                })
+        elif route_intent == "po_supplier_read" and route_module == "purchase_orders":
+            supplier_source = next((source for source in sources
+                                    if str(source.get("id") or source.get("source_id") or "") == str(route_source_id)
+                                    and source.get("integration_key") == "gis"
+                                    and {"search_suppliers", "search_purchase_orders"}.issubset(
+                                        set(source.get("allowed_tools") or [])
+                                    )), None)
+            if not supplier_source:
+                raise HTTPException(status_code=409, detail="mobile_candidate_no_longer_available")
+        elif not (route_intent == "knowledge" and route_module == "knowledge") and not (
+            route_intent == "product" and route_module == "products"
+        ):
+            raise HTTPException(status_code=400, detail="mobile_candidate_invalid")
     else:
         route = choose_route(
             tenant_id, route_message, sources, [item.model_dump() for item in eligible_candidates],
@@ -4873,6 +4995,68 @@ def chat(request: ChatRequest) -> dict[str, Any]:
             catalog_probe=catalog_probe,
             forced_sales_report_type=requested_sales_page_type,
         )
+    if prompt_mapping:
+        mapping_type = prompt_mapping.get("target_type")
+        mapping_module = prompt_mapping.get("module")
+        mapping_ref = prompt_mapping.get("target_ref")
+        mapping_parameters = prompt_mapping.get("parameters")
+        read_only_mapped_tools = {
+            "search_products", "search_purchase_orders", "search_outstanding_purchase_orders", "get_purchase_order",
+            "get_sales_report", "search_pos_transactions", "get_pos_transaction", "search_custom_orders", "get_custom_order",
+            "search_exchange_transactions", "get_exchange", "search_refunds", "get_refund", "search_reservations",
+            "get_reservation", "search_receipts", "get_inventory_receipt", "search_repair_orders", "get_repair_order",
+            "search_wishlists", "get_customer_wishlist", "search_customers", "search_customer_transactions",
+            "search_quotations", "get_quotation", "search_gift_cards", "get_gift_card", "search_appointments",
+            "get_appointment", "search_location_zones", "get_inventory_stock",
+        }
+        mapped_tools_by_module = {
+            "products": {"search_products"},
+            "purchase_orders": {"search_purchase_orders", "search_outstanding_purchase_orders", "get_purchase_order"},
+            "sales": {"get_sales_report"},
+            "pos": {"search_pos_transactions", "get_pos_transaction"},
+            "custom_orders": {"search_custom_orders", "get_custom_order"},
+            "exchange": {"search_exchange_transactions", "get_exchange"},
+            "refunds": {"search_refunds", "get_refund"},
+            "reservations": {"search_reservations", "get_reservation"},
+            "inventory_receiving": {"search_receipts", "get_inventory_receipt"},
+            "repairs": {"search_repair_orders", "get_repair_order"},
+            "wishlists": {"search_wishlists", "get_customer_wishlist"},
+            "customers": {"search_customers", "search_customer_transactions"},
+            "quotations": {"search_quotations", "get_quotation"},
+            "gift_cards": {"search_gift_cards", "get_gift_card"},
+            "appointments": {"search_appointments", "get_appointment"},
+            "location_zones": {"search_location_zones"},
+            "inventory": {"get_inventory_stock"},
+        }
+        if (mapping_type == "mcp_tool" and isinstance(mapping_module, str)
+                and mapping_ref in read_only_mapped_tools
+                and mapping_ref in mapped_tools_by_module.get(mapping_module, set())):
+            if route.get("intent") != "live" or route.get("tool") != mapping_ref:
+                return {"answer": "This prompt mapping does not resolve to its configured read-only GIS tool. Ask the FaroAI administrator to review the mapping.",
+                        "products": [], "search": None, "intent": "prompt_mapping_unavailable", "sources": [],
+                        "suggestions": [], "prompt_suggestions": [], "ai": False, "decision_used": False,
+                        "learning_candidate_recorded": False}
+            if isinstance(mapping_parameters, dict) and len(mapping_parameters) <= 20:
+                existing_arguments = route.get("tool_arguments") if isinstance(route.get("tool_arguments"), dict) else {}
+                merged_arguments = {**existing_arguments, **mapping_parameters}
+                existing_filters = existing_arguments.get("filters")
+                mapped_filters = mapping_parameters.get("filters")
+                if isinstance(existing_filters, dict) and isinstance(mapped_filters, dict):
+                    merged_arguments["filters"] = {**existing_filters, **mapped_filters}
+                route["tool_arguments"] = merged_arguments
+        elif mapping_type == "mcp_tool":
+            return {"answer": "This prompt mapping targets an unsupported or write-capable MCP tool. Ask the FaroAI administrator to choose a read-only destination.",
+                    "products": [], "search": None, "intent": "prompt_mapping_unavailable", "sources": [],
+                    "suggestions": [], "prompt_suggestions": [], "ai": False, "decision_used": False,
+                    "learning_candidate_recorded": False}
+        elif mapping_type == "base_skill":
+            allowed_mapped_skills = {"base.jewelry-search", "base.knowledge-answer"}
+            if mapping_ref not in allowed_mapped_skills or not isinstance(mapping_module, str):
+                return {"answer": "This prompt mapping targets an unsupported Base Skill. Ask the FaroAI administrator to choose a read-only destination.",
+                        "products": [], "search": None, "intent": "prompt_mapping_unavailable", "sources": [],
+                        "suggestions": [], "prompt_suggestions": [], "ai": False, "decision_used": False,
+                        "learning_candidate_recorded": False}
+            route["skill_id"] = mapping_ref
     # A missing tenant-approved tool is a local configuration result. Do not
     # call GIS's permission preflight when the route has already established
     # that no data tool can be invoked; a broken MCP connection must not mask
@@ -5149,6 +5333,10 @@ def chat(request: ChatRequest) -> dict[str, Any]:
             )
             if is_sales_report and not is_sales_report_overview and report_type else None
         )
+        if (report_arguments is not None and prompt_mapping
+                and prompt_mapping.get("target_type") == "mcp_tool"
+                and isinstance(prompt_mapping.get("parameters"), dict)):
+            report_arguments = {**report_arguments, **prompt_mapping["parameters"]}
         if is_sales_report and not is_sales_report_overview and report_arguments is None:
             return {"answer": {
                         "th": "ระบุรายงานที่ต้องการ เช่น ยอดขายตาม SKU หรือยอดขายตามโลหะ",
@@ -5878,6 +6066,590 @@ def chat(request: ChatRequest) -> dict[str, Any]:
         "learning_candidate_recorded": learning_candidate_recorded,
         "base_skill": skill_info,
     }
+
+
+def _mobile_runtime_sources(request_connections: list[MCPConnectionConfig], scopes: list[str]) -> list[dict[str, Any]]:
+    sources = [
+        {
+            "id": str(item.source_id), "source_id": str(item.source_id),
+            "integration_key": item.integration_key, "name": item.name, "mode": "live",
+            "allowed_tools": list(item.allowed_tools), "endpoint_url": item.endpoint_url,
+            "api_key": item.api_key, "auth_method": item.auth_method,
+            "actor_context": item.actor_context,
+        }
+        for item in request_connections
+    ]
+    if "gis:sales_reports:read" not in scopes:
+        for source in sources:
+            if source.get("integration_key") == "gis":
+                source["allowed_tools"] = [tool for tool in source["allowed_tools"] if tool != "get_sales_report"]
+    return sources
+
+
+def _mobile_supplier_entity_matches(query: str, suppliers: list[Any]) -> list[tuple[dict[str, Any], str, float]]:
+    query_tokens = _normalize_supplier_reference(query).split()
+    if not query_tokens:
+        return []
+    matches: list[tuple[dict[str, Any], str, float]] = []
+    for supplier in suppliers:
+        if not isinstance(supplier, dict):
+            continue
+        supplier_id = supplier.get("id")
+        if not isinstance(supplier_id, str) or not re.fullmatch(r"[a-fA-F0-9]{24}", supplier_id):
+            continue
+        name = next((supplier.get(key) for key in ("name", "organization", "supplier_name")
+                     if isinstance(supplier.get(key), str) and supplier.get(key).strip()), None)
+        if not isinstance(name, str):
+            continue
+        normalized_name = _normalize_supplier_reference(name)
+        name_tokens = normalized_name.split()
+        if not name_tokens:
+            continue
+        whole_score = SequenceMatcher(None, " ".join(query_tokens), normalized_name).ratio()
+        token_score = max(
+            (SequenceMatcher(None, token, name_token).ratio()
+             for token in query_tokens for name_token in name_tokens
+             if len(token) >= 3 and len(name_token) >= 3),
+            default=0.0,
+        )
+        score = max(whole_score, token_score)
+        if score >= 0.72:
+            matches.append((supplier, name.strip(), score))
+    return sorted(matches, key=lambda item: (-item[2], item[1].casefold()))
+
+
+def _enrich_mobile_po_supplier_candidates(
+    tenant_id: str,
+    candidates: list[dict[str, Any]],
+    sources: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Use at most one signed, bounded supplier directory read to rank PO names."""
+    source_id = next((str(item["route"].get("source_id")) for item in candidates
+                      if isinstance(item, dict) and isinstance(item.get("route"), dict)
+                      and item["route"].get("intent") == "po_supplier_read"), None)
+    source = next((item for item in sources
+                   if source_id and str(item.get("id") or item.get("source_id")) == source_id
+                   and item.get("integration_key", "gis") == "gis"
+                   and "search_suppliers" in (item.get("allowed_tools") or [])), None)
+    if source is None:
+        return candidates
+    lookup = call_approved_mcp_tool(
+        tenant_id, source, "search_suppliers",
+        {"limit": 100, "offset": 0, "include_inactive": True},
+        {"search_suppliers"},
+    )
+    payload = lookup.get("result") if lookup.get("success") else None
+    supplier_rows = payload.get("suppliers") if isinstance(payload, dict) else None
+    if not isinstance(supplier_rows, list):
+        return candidates
+
+    enriched = list(candidates)
+    additions: list[dict[str, Any]] = []
+    fuzzy_candidate_scores: list[tuple[dict[str, Any], float]] = []
+    for candidate in candidates:
+        if not isinstance(candidate, dict) or candidate.get("related_module") != "purchase_orders":
+            continue
+        route = candidate.get("route")
+        if not isinstance(route, dict) or route.get("intent") != "po_supplier_read":
+            continue
+        query = str(route.get("supplier_query") or "").strip()[:120]
+        if len(query) < 3:
+            continue
+        resolved, resolution = _resolve_short_po_supplier(query, supplier_rows)
+        if resolved and resolution == "resolved":
+            resolved_name = str(resolved.get("_resolved_name") or query).strip()
+            route["supplier_query"] = resolved_name
+            candidate["accuracy"] = max(float(candidate.get("accuracy") or 0), 0.97)
+            continue
+
+        matches = _mobile_supplier_entity_matches(query, supplier_rows)
+        if not matches:
+            continue
+        best_score = matches[0][2]
+        close_matches = [item for item in matches if item[2] >= best_score - 0.1][:3]
+        if not close_matches:
+            continue
+        route_copy = dict(route)
+        for supplier, supplier_name, match_score in close_matches:
+            revised_route = {**route_copy, "supplier_query": supplier_name}
+            original_prompt = str(candidate.get("prompt") or query)
+            revised_prompt = re.sub(re.escape(query), supplier_name, original_prompt, count=1, flags=re.I)
+            if revised_prompt == original_prompt:
+                revised_prompt = f"Purchase orders from supplier {supplier_name}"
+            score = round(min(0.99, 0.78 + (0.21 * match_score)), 3)
+            additions.append({
+                **candidate,
+                "prompt": revised_prompt,
+                "accuracy": score,
+                "route": revised_route,
+                "reason_code": "tenant_supplier_name_match",
+            })
+            fuzzy_candidate_scores.append((candidate, score))
+    for candidate, best_score in fuzzy_candidate_scores:
+        candidate["accuracy"] = min(float(candidate.get("accuracy") or 0), max(0.61, best_score - 0.1))
+    enriched.extend(additions)
+    deduplicated: dict[tuple[str, str], dict[str, Any]] = {}
+    for candidate in enriched:
+        key = (str(candidate.get("prompt") or "").casefold(), str(candidate.get("related_module") or ""))
+        current = deduplicated.get(key)
+        if current is None or float(candidate.get("accuracy") or 0) > float(current.get("accuracy") or 0):
+            deduplicated[key] = candidate
+    return sorted(deduplicated.values(), key=lambda item: (-float(item.get("accuracy") or 0),
+                                                           str(item.get("related_module") or ""),
+                                                           str(item.get("prompt") or "")))[:10]
+
+
+@app.post("/internal/v1/mobile/prompt-candidates", dependencies=[Depends(verify_internal_request)])
+def mobile_prompt_candidates(request: MobilePromptCandidatesRequest) -> dict[str, Any]:
+    tenant_id = str(request.tenant_id)
+    text = clean_text(request.text, 500)
+    if not text:
+        raise HTTPException(status_code=400, detail="empty_message")
+    sources = _mobile_runtime_sources(request.mcp_connections, request.scopes)
+    try:
+        candidates = resolve_mobile_prompt_candidates(
+            text,
+            [item.model_dump() for item in request.transcript_alternatives],
+            sources,
+            request.scopes,
+        )
+        candidates = _enrich_mobile_po_supplier_candidates(tenant_id, candidates, sources)
+    except Exception as error:
+        logger.warning(json.dumps({"event": "mobile_prompt_resolution_failed", "tenant_id": tenant_id,
+                                   "correlation_id": request.correlation_id, "error_type": type(error).__name__}))
+        raise HTTPException(status_code=503, detail="prompt_resolution_unavailable") from None
+    expires_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    safe_candidates = []
+    for candidate in candidates[:10]:
+        if not isinstance(candidate, dict):
+            continue
+        prompt = clean_text(str(candidate.get("prompt") or ""), 500)
+        module = candidate.get("related_module")
+        route = candidate.get("route")
+        if not prompt or not isinstance(module, str) or not isinstance(route, dict):
+            continue
+        safe_candidates.append({
+            "prompt": prompt,
+            "accuracy": max(0.0, min(1.0, float(candidate.get("accuracy") or 0))),
+            "related_module": module,
+            "route": route,
+            "gis_view_module": str(candidate.get("gis_view_module") or ""),
+            "reason_code": str(candidate.get("reason_code") or "route_match")[:40],
+        })
+    return {
+        "request_id": str(request.request_id or request.correlation_id),
+        "resolution_status": (
+            "no_confident_match" if not safe_candidates else
+            "ambiguous" if len(safe_candidates) > 1 and safe_candidates[0]["accuracy"] - safe_candidates[1]["accuracy"] < 0.08 else
+            "matched"
+        ),
+        "candidates": safe_candidates,
+        "expires_at": expires_at,
+    }
+
+
+def _mobile_text(value: Any, limit: int = 180) -> str | None:
+    if value is None or isinstance(value, (dict, list)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    text = clean_text(str(value), limit)
+    return text or None
+
+
+def _mobile_result_row(row: Any, module: str) -> dict[str, Any] | None:
+    if not isinstance(row, dict):
+        return None
+    safe_fields = (
+        ("sku", "SKU"), ("product_type", "Type"), ("productType", "Type"),
+        ("metal", "Metal"), ("stone", "Stone"), ("stone_type", "Stone"), ("code", "Code"),
+        ("price", "Price"), ("currency", "Currency"), ("availability", "Availability"),
+        ("status", "Status"), ("transaction_date", "Date"), ("created_at", "Created"),
+        ("due_date", "Due"), ("delivery_date", "Delivery"), ("location_name", "Location"),
+        ("supplier_name", "Supplier"), ("customer_name", "Customer"),
+        ("po_no", "PO number"), ("number", "Number"), ("quantity", "Quantity"),
+        ("total", "Total"), ("amount", "Amount"), ("balance", "Balance"),
+        ("outstanding_quantity", "Remaining quantity"), ("outstanding_amount", "Remaining amount"),
+        ("appointment_date", "Appointment date"), ("next_birthday", "Next birthday"),
+        ("date_of_birth", "Birthday"), ("zone_name", "Zone"), ("zone_type", "Zone type"),
+        ("answer", "Answer"),
+    )
+    fields: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for key, label in safe_fields:
+        if key in seen or key not in row:
+            continue
+        seen.add(key)
+        value = _mobile_text(row.get(key), 2000 if key == "answer" else 180)
+        if value is not None:
+            fields.append({"key": key, "label": label, "value": value})
+    display_key = next((key for key in (
+        "sku", "po_no", "number", "transaction_number", "reference", "name", "title", "customer_name",
+        "supplier_name", "location_name", "zone_name",
+    ) if row.get(key) not in (None, "")), None)
+    title = _mobile_text(row.get(display_key), 160) if display_key else None
+    if not title:
+        title = _mobile_text(row.get("item_name") or row.get("product_name") or row.get("description"), 160)
+    if not title:
+        return None
+    identifier = _mobile_text(row.get("sku") or row.get("po_no") or row.get("number")
+                              or row.get("transaction_number") or row.get("reference"), 100)
+    if not identifier and isinstance(row.get("id"), str) and not re.fullmatch(r"[0-9a-fA-F]{24}", row["id"]):
+        identifier = _mobile_text(row.get("id"), 100)
+    subtitle_parts = []
+    for key in ("status", "supplier_name", "location_name", "transaction_date", "date"):
+        value = _mobile_text(row.get(key), 80)
+        if value and value.casefold() != title.casefold() and value not in subtitle_parts:
+            subtitle_parts.append(value)
+    image = row.get("image") or row.get("image_url") or row.get("main_image")
+    image_url = _mobile_text(image, 1000)
+    if image_url and not image_url.startswith("https://"):
+        image_url = None
+    return {
+        "id": identifier,
+        "title": title,
+        "subtitle": " · ".join(subtitle_parts)[:240] or None,
+        "status": _mobile_text(row.get("status"), 60),
+        "image_url": image_url,
+        "fields": fields[:16],
+    }
+
+
+def _mobile_result_payload(response: dict[str, Any], module: str, page: int, page_size: int,
+                           accuracy: float, prompt: str) -> dict[str, Any]:
+    rows: list[Any] | None = None
+    total: int | None = None
+    container_available = False
+    error_code = None
+    overview_rows_need_paging = False
+    if module == "products":
+        raw = response.get("products")
+        if isinstance(raw, list):
+            rows = raw
+            container_available = bool(response.get("intent") == "product" or response.get("search"))
+            search = response.get("search") if isinstance(response.get("search"), dict) else {}
+            count = search.get("resultCount")
+            total = count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else len(raw)
+    elif module == "purchase_orders":
+        container = response.get("outstanding_purchase_orders") or response.get("purchase_orders")
+        if isinstance(container, dict) and isinstance(container.get("rows"), list):
+            rows = container["rows"]
+            total = container.get("total") if isinstance(container.get("total"), int) else len(rows)
+            container_available = True
+        elif isinstance(container, list):
+            rows = container
+            total = len(rows)
+            container_available = True
+    elif module == "sales_reports":
+        report = response.get("sales_report")
+        if isinstance(report, dict) and isinstance(report.get("data"), list):
+            rows = report["data"]
+            search = response.get("search") if isinstance(response.get("search"), dict) else {}
+            count = search.get("resultCount")
+            total = count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else len(rows)
+            container_available = True
+        else:
+            reports = response.get("sales_reports")
+            if isinstance(reports, list) and reports:
+                container_available = True
+                overview_rows_need_paging = True
+                rows = []
+                report_total = 0
+                has_report_total = False
+                for item in reports:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("status") == "unavailable" or item.get("error_code"):
+                        error_code = str(item.get("error_code") or "sales_report_unavailable")
+                        continue
+                    report_rows = item.get("data")
+                    if isinstance(report_rows, list):
+                        rows.extend({"report_type": item.get("report_type"), **row}
+                                    for row in report_rows if isinstance(row, dict))
+                        count = item.get("total")
+                        pagination = item.get("pagination") if isinstance(item.get("pagination"), dict) else {}
+                        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+                            count = pagination.get("total")
+                        if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                            report_total += count
+                            has_report_total = True
+                        else:
+                            report_total += len(report_rows)
+                total = report_total if has_report_total else len(rows)
+    elif module == "exchange":
+        container = response.get("exchange_transactions")
+        if isinstance(container, dict):
+            if container.get("error_code"):
+                error_code = str(container.get("error_code"))
+            raw = container.get("transactions") or container.get("rows")
+            if isinstance(raw, list):
+                rows = raw
+                container_available = True
+                pagination = container.get("pagination") if isinstance(container.get("pagination"), dict) else {}
+                count = pagination.get("total_transactions") or pagination.get("total")
+                total = count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else len(raw)
+    elif module in {"pos", "custom_orders", "refunds", "reservations", "inventory_receiving", "repairs",
+                    "wishlists", "customer_transactions", "quotations", "gift_cards", "appointments",
+                    "location_zones", "inventory"}:
+        container = response.get("pos_menu_records")
+        if isinstance(container, dict):
+            if container.get("error_code"):
+                error_code = str(container.get("error_code"))
+            raw = container.get("rows")
+            if isinstance(raw, list):
+                rows = raw
+                container_available = True
+                count = container.get("total")
+                total = count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else len(raw)
+    elif module == "knowledge":
+        sources = response.get("sources")
+        answer = response.get("answer")
+        if isinstance(sources, list) and sources and isinstance(answer, str) and answer.strip():
+            # Treat only source-grounded answers as successful knowledge reads.
+            rows = [{"title": "Knowledge answer", "answer": answer[:2000]}]
+            container_available = True
+            total = 1
+        elif isinstance(sources, list):
+            rows = []
+            container_available = True
+            total = 0
+
+    answer = response.get("answer")
+    if isinstance(answer, str) and re.search(
+        r"\b(?:could not retrieve|unavailable|could not verify|temporarily unavailable|couldn't verify)\b|"
+        r"ไม่สามารถ(?:ค้นหา|ดึงข้อมูล|ตรวจสอบ)|ระบบ(?:ค้นหา|ดึงข้อมูล).*ไม่พร้อม",
+        answer,
+        re.I,
+    ):
+        container_available = False
+    if error_code:
+        lookup_status = "unsupported" if error_code in {"unsupported_filter", "unsupported_field", "exchange_filter_unsupported"} else "unavailable"
+        container_available = False
+    elif not container_available or rows is None:
+        lookup_status = "unavailable"
+    elif total == 0 or (total is None and not rows):
+        lookup_status = "no_data"
+    else:
+        lookup_status = "found"
+
+    offset = (page - 1) * page_size
+    source_rows = rows or []
+    page_rows = source_rows[offset:offset + page_size] if overview_rows_need_paging else source_rows[:page_size]
+    safe_rows = []
+    if rows is not None:
+        for row in page_rows:
+            safe = _mobile_result_row(row, module)
+            if safe:
+                safe_rows.append(safe)
+    if lookup_status == "found" and rows and not safe_rows:
+        lookup_status = "unavailable"
+    if total is None and container_available:
+        total = len(rows or [])
+    rows_consumed = len(page_rows)
+    has_more = bool(lookup_status == "found" and total is not None and total > offset + rows_consumed)
+    return {
+        "prompt": prompt,
+        "accuracy": accuracy,
+        "has_result": lookup_status == "found",
+        "result": safe_rows,
+        "related_module": module,
+        "lookup_status": lookup_status,
+        "result_count": total if lookup_status in {"found", "no_data"} else None,
+        "pagination": {"page": page, "page_size": page_size, "has_more": has_more},
+        "credit_consumed": bool(response.get("ai") is True or response.get("decision_used") is True),
+    }
+
+
+@app.post("/internal/v1/mobile/prompt-execute", dependencies=[Depends(verify_internal_request)])
+def mobile_prompt_execute(request: MobilePromptExecutionRequest) -> dict[str, Any]:
+    route_plan = request.mobile_route
+    module = route_plan.get("related_module") if isinstance(route_plan, dict) else None
+    if not isinstance(module, str) or module not in MOBILE_GIS_VIEW_BY_MODULE:
+        raise HTTPException(status_code=400, detail="mobile_candidate_invalid")
+    route = route_plan.get("route") if isinstance(route_plan, dict) else None
+    if module in {"suppliers", "locations"} and isinstance(route, dict) and route.get("intent") == "live":
+        tool = "search_suppliers" if module == "suppliers" else "search_locations"
+        if route.get("tool") != tool:
+            raise HTTPException(status_code=400, detail="mobile_candidate_invalid")
+        source_id = str(route.get("source_id") or "")
+        connection = next((item for item in request.mcp_connections
+                           if item.integration_key == "gis" and str(item.source_id) == source_id), None)
+        if not connection or tool not in connection.allowed_tools:
+            raise HTTPException(status_code=409, detail="mobile_candidate_no_longer_available")
+        authorization = authorize_gis_module_view(str(request.tenant_id), connection.model_dump(), "Inventory")
+        if authorization is None:
+            raise HTTPException(status_code=503, detail="gis_module_authorization_unavailable")
+        if not authorization:
+            raise HTTPException(status_code=403, detail="gis_module_view_required")
+        route_args = route.get("tool_arguments") if isinstance(route.get("tool_arguments"), dict) else {}
+        query = clean_text(str(route_args.get("query") or ""), 150)
+        arguments = {"limit": request.page_size, "offset": (request.page - 1) * request.page_size}
+        if query:
+            arguments["query"] = query
+        lookup = call_approved_mcp_tool(str(request.tenant_id), connection.model_dump(), tool,
+                                        arguments, {tool})
+        payload = lookup.get("result") if lookup.get("success") else None
+        collection_key = "suppliers" if module == "suppliers" else "locations"
+        raw_rows = payload.get(collection_key) if isinstance(payload, dict) else None
+        if not isinstance(raw_rows, list):
+            raise HTTPException(status_code=502, detail="mcp_response_invalid")
+        rows = [item for item in (_mobile_result_row(row, module) for row in raw_rows[:request.page_size]) if item]
+        raw_total = payload.get("total")
+        total = raw_total if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= 0 else len(raw_rows)
+        found = total > 0
+        return {
+            "prompt": clean_text(request.prompt, 500),
+            "accuracy": max(0.0, min(1.0, float(route_plan.get("accuracy") or 0))),
+            "has_result": found,
+            "result": rows,
+            "related_module": module,
+            "lookup_status": "found" if found else "no_data",
+            "result_count": total,
+            "pagination": {"page": request.page, "page_size": request.page_size,
+            "has_more": total > ((request.page - 1) * request.page_size + len(raw_rows))},
+            "credit_consumed": False,
+        }
+    if module == "customers" and isinstance(route, dict) and route.get("intent") == "live":
+        if route.get("tool") != "search_customers":
+            raise HTTPException(status_code=400, detail="mobile_candidate_invalid")
+        source_id = str(route.get("source_id") or "")
+        connection = next((item for item in request.mcp_connections
+                           if item.integration_key == "gis" and str(item.source_id) == source_id), None)
+        if not connection or "search_customers" not in connection.allowed_tools:
+            raise HTTPException(status_code=409, detail="mobile_candidate_no_longer_available")
+        authorization = authorize_gis_module_view(str(request.tenant_id), connection.model_dump(), "Customer")
+        if authorization is None:
+            raise HTTPException(status_code=503, detail="gis_module_authorization_unavailable")
+        if not authorization:
+            raise HTTPException(status_code=403, detail="gis_module_view_required")
+        route_args = route.get("tool_arguments") if isinstance(route.get("tool_arguments"), dict) else {}
+        query = clean_text(str(route_args.get("query") or ""), 150)
+        if not query:
+            raise HTTPException(status_code=400, detail="mobile_candidate_invalid")
+        arguments: dict[str, Any] = {
+            "query": query,
+            "status": route_args.get("status") if route_args.get("status") in {"active", "inactive", "all"} else "active",
+            "limit": request.page_size,
+            "offset": (request.page - 1) * request.page_size,
+        }
+        for key, low, high in (
+            ("birthday_month", 1, 12),
+            ("birthday_day", 1, 31),
+            ("birth_year", 1800, datetime.now(timezone.utc).year),
+        ):
+            value = route_args.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and low <= value <= high:
+                arguments[key] = value
+        lookup = call_approved_mcp_tool(str(request.tenant_id), connection.model_dump(),
+                                        "search_customers", arguments, {"search_customers"})
+        payload = lookup.get("result") if lookup.get("success") else None
+        raw_customers = payload.get("customers") if isinstance(payload, dict) else None
+        if not isinstance(raw_customers, list):
+            raise HTTPException(status_code=502, detail="customer_search_response_invalid")
+        rows = []
+        for customer in raw_customers[:request.page_size]:
+            if not isinstance(customer, dict):
+                continue
+            name = _mobile_text(customer.get("name"), 160)
+            if name:
+                rows.append({"id": None, "title": name, "subtitle": None,
+                             "status": None, "image_url": None, "fields": []})
+        raw_total = payload.get("total")
+        total = raw_total if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= 0 else len(raw_customers)
+        offset = (request.page - 1) * request.page_size
+        raw_has_more = payload.get("has_more")
+        return {
+            "prompt": clean_text(request.prompt, 500),
+            "accuracy": max(0.0, min(1.0, float(route_plan.get("accuracy") or 0))),
+            "has_result": total > 0,
+            "result": rows,
+            "related_module": module,
+            "lookup_status": "found" if total > 0 else "no_data",
+            "result_count": total,
+            "pagination": {"page": request.page, "page_size": request.page_size,
+                           "has_more": raw_has_more if isinstance(raw_has_more, bool)
+                           else total > offset + len(raw_customers)},
+            "credit_consumed": False,
+        }
+    if module == "customers" and isinstance(route, dict) and route.get("intent") == "mobile_customer_birthday":
+        source_id = str(route.get("source_id") or "")
+        connection = next((item for item in request.mcp_connections
+                           if item.integration_key == "gis" and str(item.source_id) == source_id), None)
+        if not connection or "search_customers" not in connection.allowed_tools:
+            raise HTTPException(status_code=409, detail="mobile_candidate_no_longer_available")
+        birthday = customer_birthday_lookup(CustomerBirthdayLookupRequest(
+            tenant_id=request.tenant_id,
+            correlation_id=request.correlation_id,
+            message=request.prompt,
+            mcp_connection=connection,
+            limit=request.page_size,
+            offset=(request.page - 1) * request.page_size,
+        ))
+        data = birthday.get("data") if isinstance(birthday, dict) else None
+        customers = data.get("customers") if isinstance(data, dict) else None
+        total = data.get("total") if isinstance(data, dict) else None
+        if not isinstance(customers, list) or not isinstance(total, int) or isinstance(total, bool) or total < 0:
+            raise HTTPException(status_code=502, detail="customer_search_response_invalid")
+        rows = []
+        for customer in customers[:request.page_size]:
+            if not isinstance(customer, dict) or not isinstance(customer.get("name"), str) or not customer["name"].strip():
+                continue
+            fields = []
+            dob = customer.get("date_of_birth") if isinstance(customer.get("date_of_birth"), dict) else {}
+            month = dob.get("month")
+            day = dob.get("day")
+            if isinstance(month, int) and 1 <= month <= 12 and isinstance(day, int) and 1 <= day <= 31:
+                fields.append({"key": "birthday", "label": "Birthday", "value": f"{month:02d}-{day:02d}"})
+            next_birthday = _mobile_text(customer.get("next_birthday"), 40)
+            if next_birthday:
+                fields.append({"key": "next_birthday", "label": "Next birthday", "value": next_birthday})
+            age = customer.get("age")
+            if isinstance(age, int) and not isinstance(age, bool) and 0 <= age <= 125:
+                fields.append({"key": "age", "label": "Age", "value": str(age)})
+            rows.append({"id": None, "title": _mobile_text(customer.get("name"), 160), "subtitle": None,
+                         "status": None, "image_url": None, "fields": fields[:16]})
+        found = total > 0
+        return {
+            "prompt": clean_text(request.prompt, 500),
+            "accuracy": max(0.0, min(1.0, float(route_plan.get("accuracy") or 0))),
+            "has_result": found,
+            "result": rows,
+            "related_module": "customers",
+            "lookup_status": "found" if found else "no_data",
+            "result_count": total,
+            "pagination": {"page": request.page, "page_size": request.page_size,
+                           "has_more": bool(data.get("has_more"))},
+            "credit_consumed": False,
+        }
+    chat_request = ChatRequest(
+        tenant_id=request.tenant_id,
+        correlation_id=request.correlation_id,
+        consent=request.consent,
+        scopes=request.scopes,
+        decision_api_key=request.decision_api_key,
+        provider_candidates=request.provider_candidates,
+        mcp_connections=request.mcp_connections,
+        message=request.prompt,
+        state=(
+            {
+                "sales_report_type": detect_sales_report_type(request.prompt),
+                "sales_report_page": request.page,
+                "sales_report_prompt": request.prompt,
+            }
+            if module == "sales_reports" and detect_sales_report_type(request.prompt)
+            else {}
+        ),
+        image_text_search_credit_reserved=request.image_text_search_credit_reserved,
+        mobile_route=route_plan,
+        mobile_page=request.page,
+        mobile_page_size=request.page_size,
+    )
+    result = chat(chat_request)
+    return _mobile_result_payload(
+        result, module, request.page, request.page_size,
+        max(0.0, min(1.0, float(route_plan.get("accuracy") or 0))),
+        clean_text(request.prompt, 500),
+    )
 
 
 @app.post("/internal/v1/mcp/test", dependencies=[Depends(verify_internal_request)])

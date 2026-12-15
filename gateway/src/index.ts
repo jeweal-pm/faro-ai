@@ -8,7 +8,7 @@ import { Pool } from 'pg';
 import { Redis } from 'ioredis';
 import { z } from 'zod';
 import { artifactActorHash, artifactSchema, artifactValidationMessage } from './artifact-security.js';
-import { adminRoutes, tenantMcpRoutes, resolveTenantSessionRequest, jevDecisionApiKey, mcpConnectionsForTenant, modelCandidatesForTenant, reserveModelCredit, settleModelCredit, productImageReindexWorkerContext, dispatchProductImageEmbedding, embedProductSearchImage, embedProductSearchText, type AdminVariables } from './admin.js';
+import { adminRoutes, tenantMcpRoutes, resolveTenantSessionRequest, resolvePromptMapping, jevDecisionApiKey, mcpConnectionsForTenant, modelCandidatesForTenant, reserveModelCredit, settleModelCredit, productImageReindexWorkerContext, dispatchProductImageEmbedding, embedProductSearchImage, embedProductSearchText, type AdminVariables } from './admin.js';
 import { cleanupExpiredDocumentSources, createDocumentImportRoutes } from './document-import.js';
 const env = z.object({
     PORT: z.coerce.number().int().positive().default(3000),
@@ -56,6 +56,21 @@ const chatSchema = z.object({
     history: z.array(z.object({ role: z.enum(['user', 'assistant']), content: z.string().max(1500) })).max(8).default([]),
     state: z.record(z.unknown()).default({}),
 }).strict().refine((value) => Boolean(value.image_base64) === Boolean(value.image_media_type), { message: 'Image data and media type must be provided together.' });
+const mobilePromptCandidatesSchema = z.object({
+    text: z.string().trim().min(1).max(500),
+    transcript_alternatives: z.array(z.object({
+        text: z.string().trim().min(1).max(500),
+        asr_confidence: z.number().min(0).max(1).optional(),
+    }).strict()).max(5).default([]),
+    locale: z.string().regex(/^(?:en|th)(?:-[A-Za-z0-9]{2,8})*$/).default('en'),
+    ai_chat_consent: z.literal(true),
+    request_id: z.string().uuid().optional(),
+}).strict();
+const mobilePromptExecuteSchema = z.object({
+    candidate_id: z.string().regex(/^[A-Za-z0-9_-]{32}$/),
+    page: z.number().int().min(1).max(10_000).default(1),
+    page_size: z.number().int().min(1).max(100).default(25),
+}).strict();
 const procurementAnalysisSchema = z.object({
     operation: z.enum(['count_lines', 'count_orders', 'sum', 'average', 'minimum', 'maximum']),
     field: z.enum(['quantity', 'unit_price', 'line_total']),
@@ -430,7 +445,7 @@ async function callPython(path: string, payload: Record<string, unknown>, correl
     const data = await response.json().catch(() => null);
     if (!response.ok || typeof data !== 'object' || data === null) {
         const detail = typeof data?.detail === 'string' ? data.detail : '';
-        if (['paid_image_model_not_configured', 'image_request_over_model_limit', 'image_search_model_failed', 'image_embedding_failed_after_dispatch', 'image_search_embedding_invalid', 'image_search_unavailable', 'image_search_model_changed', 'image_search_index_unavailable', 'image_embedding_provider_unavailable', 'image_type_mismatch', 'invalid_image', 'image_too_large', 'jev_image_model_decision_unavailable', 'gis_module_view_required', 'gis_module_authorization_unavailable'].includes(detail))
+        if (['paid_image_model_not_configured', 'image_request_over_model_limit', 'image_search_model_failed', 'image_embedding_failed_after_dispatch', 'image_search_embedding_invalid', 'image_search_unavailable', 'image_search_model_changed', 'image_search_index_unavailable', 'image_embedding_provider_unavailable', 'image_type_mismatch', 'invalid_image', 'image_too_large', 'jev_image_model_decision_unavailable', 'gis_module_view_required', 'gis_module_authorization_unavailable', 'mobile_candidate_invalid', 'mobile_candidate_no_longer_available', 'prompt_resolution_unavailable'].includes(detail))
             throw new Error(`ai_service:${detail}`);
         throw new Error('ai_service_failed');
     }
@@ -593,6 +608,211 @@ api.get('/skills/base', enforceScope('chat:write'), async (c) => {
         return fail(c, 503, 'base_skill_catalog_unavailable', 'The Base Skills catalog is temporarily unavailable.');
     }
 });
+function mobileActorHeaders(c: Context<{ Variables: Variables }>): { actorContext: string; actorId: string } | null {
+    const actorContext = c.req.header('x-faroai-gis-actor-context') ?? '';
+    const actorId = c.req.header('x-faroai-document-actor') ?? '';
+    const auth = c.get('auth');
+    if (!auth.clientCredentialId || !/^[A-Za-z0-9._:-]{1,128}$/.test(actorId)
+        || actorContext.length > 2048 || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(actorContext)) return null;
+    return { actorContext, actorId };
+}
+async function ensureMobileRedis(): Promise<void> {
+    if (redis.status === 'wait') await redis.connect();
+    if (redis.status !== 'ready') throw new Error('mobile_redis_unavailable');
+}
+const mobileCandidateReadLua = `
+local raw = redis.call('GET', KEYS[1])
+if not raw then return nil end
+local item = cjson.decode(raw)
+if item.tenant_id ~= ARGV[1] or item.actor_id ~= ARGV[2] or item.credential_id ~= ARGV[3] then
+  return '__not_owner__'
+end
+return raw
+`;
+api.post('/mobile/prompt-candidates', enforceScope('chat:write'), async (c) => {
+    const raw = await c.req.text();
+    if (Buffer.byteLength(raw, 'utf8') > 8_000)
+        return fail(c, 413, 'too_large', 'The request is too large.');
+    let input;
+    try { input = JSON.parse(raw); }
+    catch { return fail(c, 400, 'invalid_request', 'The request must contain valid JSON.'); }
+    const parsed = mobilePromptCandidatesSchema.safeParse(input);
+    if (!parsed.success)
+        return fail(c, 400, 'invalid_request', 'The mobile prompt request is invalid.');
+    const auth = c.get('auth');
+    if (!auth.consent.ai_chat || parsed.data.ai_chat_consent !== true)
+        return fail(c, 403, 'consent_required', 'Chat consent is required.');
+    const actor = mobileActorHeaders(c);
+    if (!actor)
+        return fail(c, 403, 'gis_actor_required', 'A signed-in GIS user context is required.');
+    const requestId = parsed.data.request_id?.toLowerCase() ?? randomUUID();
+    try {
+        const allConnections = await mcpConnectionsForTenant(auth.tenant.id);
+        const mcpConnections = allConnections.map((connection) => connection.integration_key === 'gis'
+            ? { ...connection, actor_context: actor.actorContext }
+            : connection);
+        const resolved = await callPython('/internal/v1/mobile/prompt-candidates', {
+            tenant_id: auth.tenant.id,
+            scopes: auth.scopes,
+            mcp_connections: mcpConnections,
+            text: parsed.data.text,
+            request_id: requestId,
+            transcript_alternatives: parsed.data.transcript_alternatives,
+            locale: parsed.data.locale,
+        }, c.get('correlationId'), 8_000);
+        if (!Array.isArray(resolved.candidates) || !['matched', 'ambiguous', 'no_confident_match'].includes(String(resolved.resolution_status)))
+            return fail(c, 503, 'prompt_resolution_unavailable', 'Prompt suggestions are temporarily unavailable.');
+        if (resolved.request_id !== requestId)
+            return fail(c, 503, 'prompt_resolution_unavailable', 'Prompt suggestions are temporarily unavailable.');
+        const safeCandidates: Array<{ candidate_id: string; prompt: string; accuracy: number; related_module: string }> = [];
+        const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+        for (const candidate of resolved.candidates.slice(0, 10)) {
+            if (!candidate || typeof candidate !== 'object' || typeof candidate.prompt !== 'string'
+                || typeof candidate.related_module !== 'string' || typeof candidate.accuracy !== 'number'
+                || !Number.isFinite(candidate.accuracy) || candidate.accuracy < 0 || candidate.accuracy > 1
+                || !candidate.route || typeof candidate.route !== 'object') continue;
+            const candidateId = randomBytes(24).toString('base64url');
+            const record = {
+                tenant_id: auth.tenant.id,
+                actor_id: auth.actorId,
+                credential_id: auth.clientCredentialId,
+                prompt: candidate.prompt.slice(0, 500),
+                accuracy: candidate.accuracy,
+                related_module: candidate.related_module,
+                mobile_route: {
+                    related_module: candidate.related_module,
+                    gis_view_module: typeof candidate.gis_view_module === 'string' ? candidate.gis_view_module : '',
+                    accuracy: candidate.accuracy,
+                    route: candidate.route,
+                },
+            };
+            await ensureMobileRedis();
+            const key = `mobile-prompt:candidate:${createHash('sha256').update(candidateId).digest('hex')}`;
+            const stored = await redis.set(key, JSON.stringify(record), 'EX', 600, 'NX');
+            if (stored !== 'OK') continue;
+            safeCandidates.push({ candidate_id: candidateId, prompt: record.prompt,
+                accuracy: record.accuracy, related_module: record.related_module });
+        }
+        return c.json({
+            request_id: requestId,
+            resolution_status: safeCandidates.length === 0 ? 'no_confident_match' : resolved.resolution_status,
+            candidates: safeCandidates,
+            expires_at: expiresAt,
+        }, 200, { 'Cache-Control': 'no-store' });
+    } catch (error) {
+        if (error instanceof Error && error.message === 'ai_service:prompt_resolution_unavailable')
+            return fail(c, 503, 'prompt_resolution_unavailable', 'Prompt suggestions are temporarily unavailable.');
+        return fail(c, 503, 'prompt_resolution_unavailable', 'Prompt suggestions are temporarily unavailable.');
+    }
+});
+api.post('/mobile/prompt-execute', enforceScope('chat:write'), async (c) => {
+    const raw = await c.req.text();
+    if (Buffer.byteLength(raw, 'utf8') > 2_000)
+        return fail(c, 413, 'too_large', 'The request is too large.');
+    let input;
+    try { input = JSON.parse(raw); }
+    catch { return fail(c, 400, 'invalid_request', 'The request must contain valid JSON.'); }
+    const parsed = mobilePromptExecuteSchema.safeParse(input);
+    if (!parsed.success)
+        return fail(c, 400, 'invalid_request', 'The mobile prompt selection is invalid.');
+    const auth = c.get('auth');
+    if (!auth.consent.ai_chat)
+        return fail(c, 403, 'consent_required', 'Chat consent is required.');
+    const actor = mobileActorHeaders(c);
+    if (!actor)
+        return fail(c, 403, 'gis_actor_required', 'A signed-in GIS user context is required.');
+    let stored: string | null;
+    try {
+        await ensureMobileRedis();
+        const key = `mobile-prompt:candidate:${createHash('sha256').update(parsed.data.candidate_id).digest('hex')}`;
+        const storedCandidate = await redis.eval(mobileCandidateReadLua, 1, key, auth.tenant.id, auth.actorId, auth.clientCredentialId ?? '');
+        if (storedCandidate === '__not_owner__')
+            return fail(c, 404, 'candidate_not_found', 'The selected prompt is no longer available.');
+        stored = typeof storedCandidate === 'string' ? storedCandidate : null;
+    } catch {
+        return fail(c, 503, 'candidate_store_unavailable', 'The selected prompt is temporarily unavailable.');
+    }
+    if (!stored)
+        return fail(c, 404, 'candidate_not_found', 'The selected prompt has expired. Request new suggestions.');
+    let candidate: any;
+    try { candidate = JSON.parse(stored); }
+    catch { return fail(c, 404, 'candidate_not_found', 'The selected prompt is no longer available.'); }
+    if (candidate.tenant_id !== auth.tenant.id || candidate.actor_id !== auth.actorId
+        || candidate.credential_id !== auth.clientCredentialId || typeof candidate.prompt !== 'string'
+        || typeof candidate.related_module !== 'string' || !candidate.mobile_route || typeof candidate.mobile_route !== 'object')
+        return fail(c, 404, 'candidate_not_found', 'The selected prompt is no longer available.');
+
+    let providerCandidates: Awaited<ReturnType<typeof modelCandidatesForTenant>> = [];
+    let mcpConnections: Awaited<ReturnType<typeof mcpConnectionsForTenant>> = [];
+    let reservationId: string | null = null;
+    try {
+        const needsKnowledgeAnswerModel = candidate.related_module === 'knowledge';
+        const [loadedProviders, loadedConnections] = await Promise.all([
+            needsKnowledgeAnswerModel ? modelCandidatesForTenant(auth.tenant.id) : Promise.resolve([]),
+            mcpConnectionsForTenant(auth.tenant.id),
+        ]);
+        providerCandidates = loadedProviders;
+        mcpConnections = loadedConnections;
+        if (needsKnowledgeAnswerModel && providerCandidates.length > 0) {
+            reservationId = await reserveModelCredit(auth.tenant.id, c.get('correlationId'));
+            if (!reservationId) providerCandidates = [];
+        }
+    } catch {
+        return fail(c, 503, 'tenant_configuration_unavailable', 'The tenant configuration is temporarily unavailable.');
+    }
+    mcpConnections = mcpConnections.map((connection) => connection.integration_key === 'gis'
+        ? { ...connection, actor_context: actor.actorContext }
+        : connection);
+    try {
+        const result = await callPython('/internal/v1/mobile/prompt-execute', {
+            tenant_id: auth.tenant.id,
+            consent: { ...auth.consent, ai_chat: true, ai_improve: false, ai_training_local: false, ai_training_shared: false },
+            scopes: auth.scopes,
+            decision_api_key: '',
+            provider_candidates: providerCandidates,
+            mcp_connections: mcpConnections,
+            prompt: candidate.prompt,
+            mobile_route: candidate.mobile_route,
+            page: parsed.data.page,
+            page_size: parsed.data.page_size,
+            image_text_search_credit_reserved: Boolean(reservationId),
+        }, c.get('correlationId'), 65_000);
+        const resultSchema = z.object({
+            prompt: z.string().max(500), accuracy: z.number().min(0).max(1), has_result: z.boolean(),
+            result: z.array(z.object({
+                id: z.string().max(100).nullable(), title: z.string().min(1).max(160), subtitle: z.string().max(240).nullable(),
+                status: z.string().max(60).nullable(), image_url: z.string().max(1000).nullable(),
+                fields: z.array(z.object({ key: z.string().max(80), label: z.string().max(80), value: z.string().max(2000) }).strict()).max(16),
+            }).strict()).max(100),
+            related_module: z.string().max(60),
+            lookup_status: z.enum(['found', 'no_data', 'denied', 'unsupported', 'unavailable']),
+            result_count: z.number().int().nonnegative().nullable(),
+            pagination: z.object({ page: z.number().int().min(1), page_size: z.number().int().min(1).max(100), has_more: z.boolean() }).strict(),
+            error_code: z.string().max(60).optional(),
+            credit_consumed: z.boolean().optional(),
+        }).strict();
+        const validated = resultSchema.safeParse(result);
+        if (!validated.success) {
+            if (reservationId) await settleModelCredit(reservationId, false).catch(() => undefined);
+            return fail(c, 502, 'invalid_mobile_result', 'FaroAI returned an invalid lookup result.');
+        }
+        if (reservationId) await settleModelCredit(reservationId,
+            validated.data.credit_consumed ?? (result.ai === true || result.decision_used === true));
+        const { credit_consumed: _creditConsumed, ...publicResult } = validated.data;
+        return c.json(publicResult, 200, { 'Cache-Control': 'no-store' });
+    } catch (error) {
+        if (reservationId) await settleModelCredit(reservationId, false).catch(() => undefined);
+        if (error instanceof Error && error.message === 'ai_service:gis_module_view_required')
+            return fail(c, 403, 'gis_module_view_required', 'Your GIS role does not have View permission for this module.');
+        if (error instanceof Error && error.message === 'ai_service:gis_module_authorization_unavailable')
+            return fail(c, 503, 'gis_module_authorization_unavailable', 'GIS could not verify your module permission. Please retry or contact the GIS administrator.');
+        if (error instanceof Error && error.message === 'ai_service:mobile_candidate_no_longer_available')
+            return fail(c, 409, 'candidate_no_longer_available', 'The selected search is no longer enabled. Request suggestions again.');
+        if (error instanceof Error && error.message === 'ai_service:mobile_candidate_invalid')
+            return fail(c, 400, 'candidate_invalid', 'The selected prompt could not be validated.');
+        return fail(c, 502, 'mobile_lookup_unavailable', 'FaroAI could not complete this lookup. Please try again.');
+    }
+});
 api.post('/chat', enforceScope('chat:write'), async (c) => {
     const raw = await c.req.text();
     if (Buffer.byteLength(raw, 'utf8') > 2_100_000)
@@ -630,7 +850,8 @@ api.post('/chat', enforceScope('chat:write'), async (c) => {
         return fail(c, 503, 'tenant_configuration_unavailable', 'The model or MCP configuration is temporarily unavailable.');
     }
     try {
-        const isBareSalesOverview = /^(?:sales?|sales\s+reports?|ยอดขาย|รายงานยอดขาย)(?:\s+(?:this month|current month|last month|previous month|today|this week|last week|previous week|this year|current year|last year|previous year|year to date|ytd|q[1-4](?:\s+20\d{2})?|20\d{2}-\d{2}-\d{2}|january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sep|october|oct|november|nov|december|dec|เดือนนี้|เดือนปัจจุบัน|เดือนก่อน|เดือนที่แล้ว|วันนี้|สัปดาห์นี้|อาทิตย์นี้|สัปดาห์ก่อน|อาทิตย์ก่อน|ปีนี้|ปีก่อน|ปีที่แล้ว))*[?.!,;]*$/i.test(parsed.data.message.trim());
+        const promptResolution = await resolvePromptMapping(auth.tenant.id, parsed.data.message);
+        const isBareSalesOverview = /^(?:sales?|sales\s+reports?|ยอดขาย|รายงานยอดขาย)(?:\s+(?:this month|current month|last month|previous month|today|this week|last week|previous week|this year|current year|last year|previous year|year to date|ytd|q[1-4](?:\s+20\d{2})?|20\d{2}-\d{2}-\d{2}|january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sep|october|oct|november|nov|december|dec|เดือนนี้|เดือนปัจจุบัน|เดือนก่อน|เดือนที่แล้ว|วันนี้|สัปดาห์นี้|อาทิตย์นี้|สัปดาห์ก่อน|อาทิตย์ก่อน|ปีนี้|ปีก่อน|ปีที่แล้ว))*[?.!,;]*$/i.test(promptResolution.message.trim());
         const result = await callPython('/internal/v1/chat', {
             tenant_id: auth.tenant.id,
             consent: auth.consent,
@@ -641,7 +862,8 @@ api.post('/chat', enforceScope('chat:write'), async (c) => {
             mcp_connections: mcpConnections.map((connection) => connection.integration_key === 'gis'
                 ? { ...connection, actor_context: c.req.header('x-faroai-gis-actor-context') ?? '' }
                 : connection),
-            message: parsed.data.message,
+            message: promptResolution.message,
+            prompt_mapping: promptResolution.mapping,
             image_base64: parsed.data.image_base64,
             image_media_type: parsed.data.image_media_type,
             image_query_credit_reserved: Boolean(parsed.data.image_base64 && reservationId),
