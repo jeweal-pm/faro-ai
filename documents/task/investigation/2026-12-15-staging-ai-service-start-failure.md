@@ -6,6 +6,8 @@
 - AST parsing passed for the changed AI service files. This does not establish successful Python imports or application startup.
 - The diagnostic returned no recognized AI log class, so the exact Python startup exception remains unknown. Raw SSM and container output were deliberately kept out of workflow logs.
 - Current diagnostics do not indicate a new required environment variable: required preflight checks passed, and the inspected existing secret presence/length checks passed. The correctness of every existing credential was not validated.
-- Added sanitized `AI_EXCEPTION_TYPE` and `AI_APP_FRAME` output to the existing diagnostic-only workflow. YAML parsing, `git diff --check`, and a synthetic extraction check passed; this enhanced diagnostic has not yet been run against staging.
-- **Next evidence needed:** run the enhanced diagnostic-only workflow and classify the exception before creating a new image or deploying.
+- Added sanitized `AI_EXCEPTION_TYPE` and `AI_APP_FRAME` output to the existing diagnostic-only workflow. It reported `ImportError` at `mobile_prompt_resolution.py:16:<module>`.
+- Source inspection confirms `is_compact_catalog_probe` is defined by `prompt_matching.py` but imported from `routing.py`. This bad import prevents the AI service from starting; it is the confirmed cause of the staging deployment failure. No new environment variable is required based on the evidence.
+- Corrected the import in `mobile_prompt_resolution.py` to load `is_compact_catalog_probe` from `prompt_matching.py`.
+- **Next:** validate and deploy a new image, then verify staging service readiness.
 - See [investigation record](../../change_log/15-12-26/staging-ai-service-start-failure-investigation.md).

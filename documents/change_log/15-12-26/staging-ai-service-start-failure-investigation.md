@@ -9,5 +9,7 @@
 - A second deploy attempt (`49515741179`) reproduced the same `START_SERVICES` failure on the same immutable commit. A second diagnostic (`49516446520`) found the AI service still restarting (exit 1, 38 restarts), with the same unclassified log result.
 - No new environment variable is indicated by current evidence: required preflight checks passed, and the existing runtime secret presence/length checks passed. The diagnostics do not verify every credential's correctness.
 - Extended the diagnostic-only workflow to report only a Python exception class and an `app.py:line:function` frame. It does not print exception messages or raw logs. YAML parsing, `git diff --check`, and a synthetic sanitized-extraction check passed.
-- Next: commit and push this diagnostic-only change with CI skipped, run that mode without image build/deploy, then fix the confirmed cause and deploy a new commit.
-- This iteration is authorized by the user and is in progress; the enhanced diagnostic has not yet run against staging.
+- The enhanced diagnostic identified `ImportError` at `mobile_prompt_resolution.py:16:<module>`. Source inspection found `is_compact_catalog_probe` imported from `.routing`, although the function is defined in `.prompt_matching`; this is the confirmed startup failure.
+- Corrected the import to source `is_compact_catalog_probe` from `.prompt_matching`; other routing imports remain unchanged.
+- Next: validate the changed module, deploy a new immutable commit, then verify staging readiness. No raw exception message or log was emitted.
+- This iteration is authorized by the user and is in progress; the corrected code has not yet been deployed.

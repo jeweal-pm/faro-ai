@@ -13,7 +13,8 @@ from difflib import SequenceMatcher
 from typing import Any
 
 from .periods import parse_period, remove_period_phrases, requires_period_clarification
-from .routing import READ_ONLY_MCP_TOOLS, choose_route, is_compact_catalog_probe, is_product_discovery_query
+from .prompt_matching import is_compact_catalog_probe
+from .routing import READ_ONLY_MCP_TOOLS, choose_route, is_product_discovery_query
 from .sales_reports import detect_sales_report_type, is_sales_overview_prompt
 from .pos_menu_prompts import match_pos_menu_prompt
 from .short_prompts import (
