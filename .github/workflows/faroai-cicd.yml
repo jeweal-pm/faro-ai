@@ -594,9 +594,22 @@ jobs:
                   categories = [name for name, phrase in [('CONNECTION_REFUSED','connection refused'),('TIMEOUT','timed out'),('HTTP_503','http error 503'),('COMMAND_MISSING','not found')] if phrase in output]
                   print('HEALTHCHECK=' + str(entry.get('ExitCode', 'unknown')) + ':' + ','.join(categories or ['OTHER']))
           logs = run('docker', 'logs', '--tail', '120', 'faroai-ai-service-1')
-          combined = (logs.stdout + logs.stderr).lower()
+          log_text = logs.stdout + logs.stderr
+          combined = log_text.lower()
           patterns = [('MODULE_MISSING','modulenotfounderror'),('SETTINGS_INVALID','validationerror'),('DATABASE_ERROR','operationalerror'),('CONNECTION_REFUSED','connection refused'),('QDRANT_ERROR','qdrant'),('REDIS_ERROR','redis'),('MEMORY_ERROR','memoryerror'),('OOM','out of memory'),('PORT_BIND_ERROR','address already in use'),('STARTUP_COMPLETE','application startup complete'),('SERVER_RUNNING','uvicorn running')]
           print('AI_LOG_CLASSES=' + ','.join(name for name, phrase in patterns if phrase in combined))
+          import re
+          exception_matches = re.findall(r'(?m)^\s*((?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*(?:Error|Exception|Failure|Interrupt|Exit|Group))(?::|$)', log_text)
+          if exception_matches:
+              print('AI_EXCEPTION_TYPE=' + exception_matches[-1].rsplit('.', 1)[-1])
+          else:
+              print('AI_EXCEPTION_TYPE=NOT_FOUND')
+          app_frames = re.findall(r'File "(/app/faroai/([^"/]+\.py))", line ([0-9]+), in (<module>|[A-Za-z_]\w*)', log_text)
+          if app_frames:
+              frame = app_frames[-1]
+              print('AI_APP_FRAME=' + frame[1] + ':' + frame[2] + ':' + frame[3])
+          else:
+              print('AI_APP_FRAME=NOT_FOUND')
           api_item = run('docker', 'inspect', 'faroai-api-1')
           if api_item.returncode:
               print('API_CONTAINER=NOT_FOUND')
